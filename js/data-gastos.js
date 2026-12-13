@@ -37,6 +37,10 @@ async function cargarGastos() {
         }, err => {
           console.error(err);
           if (!window._uid) return; // sesión ya cerrada — listener obsoleto, ignorar
+          // FIX: antes esto fallaba en silencio -- este dispositivo seguía
+          // viendo y guardando gastos SOLO en localStorage, divergiendo del
+          // resto sin ningún aviso (igual que ya se avisa en data-ordenes.js).
+          window.toast('⚠️ Gastos: Firestore no disponible — modo local en este dispositivo');
           gastosListenerStarted = false;
           cargarGastosLocal();
         });
