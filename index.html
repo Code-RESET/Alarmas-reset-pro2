@@ -862,6 +862,14 @@ window.IDB = IDB;
 // ═══════════════════════════════════════
 // HELPERS
 // ═══════════════════════════════════════
+// Convierte un monto a número de verdad. Si en Firestore quedó guardado como
+// texto ('500'), "suma + '500'" PEGA el texto ("0500") en lugar de sumar.
+// Valores vacíos o inválidos cuentan como 0.
+function montoNum(v){ const x = Number(v); return Number.isFinite(x) ? x : 0; }
+window.montoNum = montoNum;
+// Deja total y a_cuenta_total como números en una orden recién leída.
+function normalizarOrden(o){ o.total = montoNum(o.total); o.a_cuenta_total = montoNum(o.a_cuenta_total); return o; }
+window.normalizarOrden = normalizarOrden;
 function fmt(n){ return '$'+(parseFloat(n)||0).toLocaleString('es-MX',{minimumFractionDigits:0,maximumFractionDigits:0}); }
 function esc(s){ if(s==null)return''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#x27;').replace(/\//g,'&#x2F;'); }
 // Argumento seguro para handlers inline (onclick="fn(${jsa(x)})"): el navegador
@@ -1094,9 +1102,9 @@ async function _processOfflineQueue() {
             const nuevos = (d.abonos||[]).filter(a => !enSrv.has(clave(a)));
             if (!nuevos.length) return;
             const suma = nuevos.reduce((t,a)=>t+(a.monto||0),0);
-            const aCuenta = Math.round(((srv.a_cuenta_total||0) + suma) * 100) / 100;
+            const aCuenta = Math.round((montoNum(srv.a_cuenta_total) + suma) * 100) / 100;
             const upd = { abonos: [...(srv.abonos||[]), ...nuevos], a_cuenta_total: aCuenta };
-            if ((srv.total||0) - aCuenta <= 0.01) upd.estado = 'PAGADO';
+            if (montoNum(srv.total) - aCuenta <= 0.01) upd.estado = 'PAGADO';
             tx.update(ref, upd);
           });
         } else {
@@ -3036,8 +3044,8 @@ async function abonarOrden(id, monto) {
         const snap = await tx.get(ref);
         if (!snap.exists()) throw new Error('ORDEN_NO_EXISTE');
         const data = snap.data();
-        const totalSrv = data.total || 0;
-        const aCuentaSrv = data.a_cuenta_total || 0;
+        const totalSrv = montoNum(data.total);
+        const aCuentaSrv = montoNum(data.a_cuenta_total);
         const saldoSrv = totalSrv - aCuentaSrv;
         if (monto > saldoSrv + 0.01) throw Object.assign(new Error('SALDO_EXCEDIDO'), { saldoSrv });
         nuevoACuenta = aCuentaSrv + monto;
@@ -3331,7 +3339,7 @@ function procesarRestaurarJSON(event) {
           for (let i = 0; i < nuevas.length; i += 400) {
             const batch = writeBatch(window._firebaseDb);
             for (const orden of nuevas.slice(i, i + 400)) {
-              const d = {...orden}; const id = d.id; delete d.id;
+              const d = normalizarOrden({...orden}); const id = d.id; delete d.id;
               batch.set(id && !String(id).startsWith('local_') ? docOrden(String(id)) : doc(colOrdenes()), d);
             }
             if ((await window._fsEscribir(batch.commit(), 15000)) === 'pendiente') pendiente = true;
@@ -3344,7 +3352,7 @@ function procesarRestaurarJSON(event) {
         toast(pendiente ? '☁️ Respaldo guardado sin señal — se subirá al volver la conexión' : '✅ ' + nuevas.length + ' órdenes restauradas');
         return;
       }
-      ordenes = nuevas;
+      ordenes = nuevas.map(o => normalizarOrden({...o}));
       await guardarLocal();
       renderAll();
       toast('✅ ' + nuevas.length + ' órdenes restauradas');

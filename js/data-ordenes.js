@@ -22,17 +22,17 @@ async function cargarOrdenesLocal() {
     if (window.IDB.db) {
       const data = await window.IDB.getAll();
       if (data && data.length > 0) {
-        window.ordenes = data.sort((a,b)=>(b.fecha_creacion||0)-(a.fecha_creacion||0));
+        window.ordenes = data.map(window.normalizarOrden).sort((a,b)=>(b.fecha_creacion||0)-(a.fecha_creacion||0));
         window.renderAll(); window._ordenesListas = true; return;
       }
       const ls = localStorage.getItem('alarmas_ordenes');
       if (ls) {
-        try { window.ordenes = JSON.parse(ls); await window.IDB.putAll(window.ordenes); } catch(e) { window.ordenes = []; }
+        try { window.ordenes = JSON.parse(ls).map(window.normalizarOrden); await window.IDB.putAll(window.ordenes); } catch(e) { window.ordenes = []; }
         window.renderAll(); window._ordenesListas = true; return;
       }
     }
     const data = localStorage.getItem('alarmas_ordenes');
-    window.ordenes = data ? JSON.parse(data) : [];
+    window.ordenes = data ? JSON.parse(data).map(window.normalizarOrden) : [];
   } catch(e) {
     window.ordenes = [];
     console.error(e);
@@ -54,7 +54,7 @@ async function cargarOrdenes() {
         fsListenerStarted = true;
         let avisadoTope = false;
         _unsubOrdenes = onSnapshot(q, snap => {
-          window.ordenes = snap.docs.map(d=>({id:d.id,...d.data()}));
+          window.ordenes = snap.docs.map(d=>window.normalizarOrden({id:d.id,...d.data()}));
           // Antes, al pasar el tope las órdenes más viejas desaparecían de la
           // pantalla y de los totales sin ningún aviso.
           if (snap.size >= window.ORDENES_LIMIT_SEGURIDAD && !avisadoTope) {
@@ -111,7 +111,7 @@ async function guardarOrden(orden, base) {
               const srv = snap.data();
               const upd = {...parche};
               if (ajuste) {
-                upd.a_cuenta_total = Math.round(((srv.a_cuenta_total||0) + deltaACuenta) * 100) / 100;
+                upd.a_cuenta_total = Math.round((window.montoNum(srv.a_cuenta_total) + deltaACuenta) * 100) / 100;
                 upd.abonos = [...(srv.abonos||[]), ajuste];
               }
               if (estadoCambiado) upd.estado = orden.estado;
