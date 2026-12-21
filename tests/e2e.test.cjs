@@ -7,7 +7,9 @@
 // Cubre: login, cuenta no autorizada, abonos por transacción, edición
 // concurrente que conserva abonos (A2), archivado en lote (A5), cambio de
 // estado con verificación (B4), folio de cotización compartido (B3) y
-// redirección de checklist.html sin sesión.
+// redirección de checklist.html sin sesión. Fase 1 (dinero): IVA exento,
+// montos como texto, una sola regla de "por cobrar", total vs abonado y
+// redondeo a centavos.
 const { chromium } = require('playwright');
 const http = require('http');
 const fs = require('fs');
@@ -152,6 +154,61 @@ async function login(p, base, email) {
     const folios = await p.evaluate(async () => [await _reservarFolioCot(), await _reservarFolioCot()]);
     const cont = await leerFS('usuarios/compartido/contadores/cotizaciones');
     verificar('B3: folios consecutivos desde el contador compartido', folios[1] === folios[0] + 1 && cont.ultimo.integerValue === String(folios[1]), { folios, cont });
+
+    // ── Fase 1 (dinero) ──
+    // C1: "0% (exento)" no debe cobrar IVA
+    const cot = await p.evaluate(() => {
+      localStorage.removeItem('cot_iva'); showTab('cotizaciones');
+      const fila = document.querySelector('#cot-partidas .partida-row');
+      fila.querySelector('.cot-psubtotal').value = '100';
+      document.getElementById('c-iva-pct').value = '0';
+      const r0 = recalcCot();
+      document.getElementById('c-iva-pct').value = '16';
+      const r16 = recalcCot();
+      fila.querySelector('.cot-psubtotal').value = '99.50';
+      const rDec = recalcCot();
+      return { iva0: r0.iva, total0: r0.total, total16: r16.total, ivaDec: rDec.iva, totalDec: rDec.total };
+    });
+    verificar('C1: IVA 0% (exento) da total 100 sin IVA', cot.iva0 === 0 && cot.total0 === 100, cot);
+    verificar('C1: IVA 16% sigue dando 116', cot.total16 === 116, cot);
+    verificar('IVA redondeado a centavos (99.50 → 15.92 / 115.42)', cot.ivaDec === 15.92 && cot.totalDec === 115.42, cot);
+
+    // C2 / A2: una sola regla de "por cobrar"; montos como texto se suman
+    await docFS('usuarios/compartido/ordenes/t1', { vehiculo: S('Golf'), cliente: S('Texto'), estado: S('EN_PROCESO'), total: S('500'), a_cuenta_total: S('0'), fecha_creacion: N(Date.now()) });
+    await docFS('usuarios/compartido/ordenes/t2', { vehiculo: S('Polo'), cliente: S('Texto'), estado: S('PENDIENTE'), total: S('250'), a_cuenta_total: N(0), fecha_creacion: N(Date.now()) });
+    await p.waitForTimeout(1500);
+    const pc = await p.evaluate(() => {
+      const ts = ordenes.filter(o => o.cliente === 'Texto');
+      return { tipos: ts.map(o => typeof o.total), suma: porCobrarDe(ts),
+        negativo: saldoDe({ total: 500, a_cuenta_total: 800 }),
+        mezcla: porCobrarDe([{ estado: 'EN_PROCESO', total: 800, a_cuenta_total: 0 }, { estado: 'PENDIENTE', total: 500, a_cuenta_total: 800 }]) };
+    });
+    verificar('A2: montos guardados como texto se leen como número y suman 750', pc.tipos.every(t => t === 'number') && pc.suma === 750, pc);
+    verificar('C2: EN_PROCESO cuenta y un sobrepago no resta (800)', pc.negativo === 0 && pc.mezcla === 800, pc);
+
+    // A1: editar el total con un abono concurrente no deja saldo negativo
+    await docFS('usuarios/compartido/ordenes/o3', { vehiculo: S('March'), cliente: S('Luis'), estado: S('PENDIENTE'), total: N(1000), a_cuenta_total: N(400), fecha_creacion: N(Date.now()) });
+    await p.waitForTimeout(1500);
+    await fetch(`${FS}:commit`, { method: 'POST', headers: ADMIN, body: JSON.stringify({ writes: [{ transform: {
+      document: `projects/${PROJ}/databases/(default)/documents/usuarios/compartido/ordenes/o3`,
+      fieldTransforms: [{ fieldPath: 'a_cuenta_total', increment: N(400) }] } }] }) });
+    const a1 = await p.evaluate(async () => {
+      try { await guardarOrden({ ...ordenes.find(o => o.id === 'o3'), total: 500, a_cuenta_total: 400, estado: 'PENDIENTE' }, { a_cuenta_total: 400, estado: 'PENDIENTE' }); return 'guardó'; }
+      catch (e) { return e.message; }
+    });
+    const o3 = await leerFS('usuarios/compartido/ordenes/o3');
+    verificar('A1: rechaza total menor que lo abonado en el servidor', a1 === 'TOTAL_MENOR_QUE_ABONADO' && o3.total.integerValue === '1000', { a1, total: o3.total });
+
+    // Redondeo de abonos: 0.1 + 0.2 = 0.3 exacto; 100.009 sobre saldo 100 se rechaza
+    await docFS('usuarios/compartido/ordenes/o4', { vehiculo: S('Sentra'), cliente: S('Eva'), estado: S('PENDIENTE'), total: { doubleValue: 0.3 }, a_cuenta_total: N(0), fecha_creacion: N(Date.now()) });
+    await docFS('usuarios/compartido/ordenes/o5', { vehiculo: S('Versa'), cliente: S('Eva'), estado: S('PENDIENTE'), total: N(100), a_cuenta_total: N(0), fecha_creacion: N(Date.now()) });
+    await p.waitForTimeout(1500);
+    const ab = await p.evaluate(async () => [await abonarOrden('o4', 0.1), await abonarOrden('o4', 0.2), await abonarOrden('o5', 100.009)]);
+    await p.waitForTimeout(1000);
+    const o4 = await leerFS('usuarios/compartido/ordenes/o4');
+    const o5 = await leerFS('usuarios/compartido/ordenes/o5');
+    verificar('abonos 0.1 + 0.2 quedan en 0.3 exacto y PAGADO', ab[0] && ab[1] && Number(o4.a_cuenta_total.doubleValue) === 0.3 && o4.estado.stringValue === 'PAGADO', o4);
+    verificar('abono de 100.009 a saldo 100 se rechaza', ab[2] === false && Number(o5.a_cuenta_total.integerValue ?? o5.a_cuenta_total.doubleValue) === 0, { ab, o5: o5.a_cuenta_total });
 
     await p.reload(); await p.waitForTimeout(6000);
     verificar('la sesión sigue al recargar', await p.evaluate(() => !document.getElementById('auth-gate') && !!window._authUser));
