@@ -2180,7 +2180,10 @@ function cotIvaActivo() {
 
 function getIvaRateCot() {
   if (!cotIvaActivo()) return 0;
-  return (parseFloat(document.getElementById('c-iva-pct')?.value) || 16) / 100;
+  // Ojo: no usar "|| 16". El 0 de "0% (exento)" cuenta como falso en JS y
+  // se cambiaba por 16. Solo si el valor no es un número se usa 16.
+  const pct = parseFloat(document.getElementById('c-iva-pct')?.value);
+  return (Number.isFinite(pct) ? pct : 16) / 100;
 }
 
 function setIvaCot(activo) {
