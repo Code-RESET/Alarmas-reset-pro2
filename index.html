@@ -2966,7 +2966,7 @@ async function cambiarEstado(id, nuevoEstado) {
 function abrirModalAbono(id) {
   const o = ordenes.find(x=>x.id===id);
   if (!o) return;
-  const total = o.total||0, aCuenta = o.a_cuenta_total||0, saldo = total-aCuenta;
+  const saldo = saldoDe(o);
   if (saldo <= 0) { toast('✅ Esta orden ya está saldada'); return; }
   const abonosPrevios = (o.abonos||[]).slice().reverse().map(a =>
     `<div style="display:flex;justify-content:space-between;font-size:13px;padding:6px 0;border-bottom:1px solid var(--border)">
@@ -2982,7 +2982,8 @@ function abrirModalAbono(id) {
     </div>
     <div class="form-group" style="margin-bottom:20px">
       <label class="form-label">Monto del abono</label>
-      <input class="form-input" id="abono-monto" type="number" step="0.01" min="0.01" max="${esc(saldo)}" placeholder="0" value="${esc(saldo)}">
+      <input class="form-input" id="abono-monto" type="number" inputmode="decimal" step="0.01" min="0.01" max="${esc(saldo)}" placeholder="¿Cuánto te dio el cliente?" value="">
+      <button type="button" class="btn btn-ghost btn-sm" style="margin-top:8px" onclick="document.getElementById('abono-monto').value=${jsa(saldo)}">Liquidar todo (${fmt(saldo)})</button>
     </div>
     <div style="display:flex;gap:10px;margin-bottom:${abonosPrevios?'20px':'0'}">
       <button class="btn btn-primary" style="flex:1" onclick="submitAbono(${jsa(id)})">💰 Registrar abono</button>
@@ -2991,6 +2992,9 @@ function abrirModalAbono(id) {
     ${abonosPrevios ? `<div class="form-section">Abonos anteriores</div>${abonosPrevios}` : ''}
   `;
   document.getElementById('modal-cliente').classList.add('open');
+  // El campo empieza vacío: antes venía con el saldo completo y un toque
+  // de más liquidaba la orden aunque el cliente hubiera dado menos.
+  setTimeout(() => document.getElementById('abono-monto')?.focus(), 50);
 }
 
 let _guardandoAbono = false;
