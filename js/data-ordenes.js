@@ -115,11 +115,19 @@ async function guardarOrden(orden, base) {
                 upd.abonos = [...(srv.abonos||[]), ajuste];
               }
               if (estadoCambiado) upd.estado = orden.estado;
+              // El formulario validó "A cuenta <= total" con SU copia, pero otro
+              // dispositivo pudo abonar mientras se editaba. Se revisa contra lo
+              // que REALMENTE hay en el servidor: el total nunca puede quedar
+              // menor que lo ya abonado (antes quedaba saldo negativo).
+              const totalFinal = window.montoNum('total' in upd ? upd.total : srv.total);
+              const aCuentaFinal = window.montoNum('a_cuenta_total' in upd ? upd.a_cuenta_total : srv.a_cuenta_total);
+              if (totalFinal + 0.009 < aCuentaFinal) throw Object.assign(new Error('TOTAL_MENOR_QUE_ABONADO'), { aCuentaFinal });
               tx.update(ref, upd);
             });
             return 'ok';
           } catch(e) {
             if (e.message === 'ORDEN_NO_EXISTE') { window.toast('⚠️ Esta orden ya no existe'); throw e; }
+            if (e.message === 'TOTAL_MENOR_QUE_ABONADO') { window.toast('⚠️ El total no puede ser menor que lo ya abonado (' + window.fmt(e.aCuentaFinal) + '). Otro dispositivo pudo registrar un abono.'); throw e; }
             if (e.code && e.code !== 'unavailable' && e.code !== 'failed-precondition') throw e;
             // sin red real: sigue al camino offline
           }
@@ -139,7 +147,7 @@ async function guardarOrden(orden, base) {
       }
     } catch(e) {
       console.error(e);
-      if (e.message !== 'ORDEN_NO_EXISTE') window.toast('⚠️ No se pudo guardar la orden: ' + (e.code || e.message || e));
+      if (e.message !== 'ORDEN_NO_EXISTE' && e.message !== 'TOTAL_MENOR_QUE_ABONADO') window.toast('⚠️ No se pudo guardar la orden: ' + (e.code || e.message || e));
       throw e;
     }
   }
