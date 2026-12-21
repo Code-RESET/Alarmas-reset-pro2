@@ -96,21 +96,21 @@ window._authPendiente = true;
 
 <!-- MÓDULO firebase-init.js: mismo comportamiento que antes, ahora en archivo
      aparte (js/firebase-init.js) para facilitar mantenimiento. -->
-<script type="module" src="js/firebase-init.js?v=23"></script>
+<script type="module" src="js/firebase-init.js?v=24"></script>
 <!-- MÓDULO firestore-paths.js: rutas de colecciones/documentos de Firestore,
      expuestas como funciones globales (window.colOrdenes, etc.) para que el
      resto del código las siga usando sin cambios. -->
-<script type="module" src="js/firestore-paths.js?v=23"></script>
+<script type="module" src="js/firestore-paths.js?v=24"></script>
 <!-- MÓDULO data-ordenes.js: carga/guardado/eliminación de órdenes.
      Depende de window.ordenes, window.IDB, window.renderAll, etc. — ver
      comentarios dentro del archivo. Debe cargar DESPUÉS de firebase-init.js
      y firestore-paths.js, aunque en la práctica no importa el orden exacto
      porque solo se usan dentro de funciones, no al cargar el módulo. -->
-<script type="module" src="js/data-ordenes.js?v=23"></script>
+<script type="module" src="js/data-ordenes.js?v=24"></script>
 <!-- MÓDULO data-clientes.js: carga/guardado/eliminación de clientes. -->
-<script type="module" src="js/data-clientes.js?v=23"></script>
+<script type="module" src="js/data-clientes.js?v=24"></script>
 <!-- MÓDULO data-gastos.js: carga/guardado/eliminación de gastos de materiales. -->
-<script type="module" src="js/data-gastos.js?v=23"></script>
+<script type="module" src="js/data-gastos.js?v=24"></script>
 
 <link rel="manifest" href="manifest.json">
 <meta name="theme-color" content="#ff6b35">
@@ -418,7 +418,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-body);font-si
     <button class="sidebar-top-close" onclick="closeSidebar()" aria-label="Cerrar menú">✕</button>
     <div style="min-width:0">
       <img class="sidebar-logo" src="assets/logo-reset-compact.png" alt="RESET Alarmas y GPS" width="640" height="218">
-      <div class="sidebar-version">Control de Órdenes · v3.0</div>
+      <div class="sidebar-version">Control de Órdenes · v3.1</div>
     </div>
   </div>
 
@@ -482,7 +482,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--font-body);font-si
 
   <button class="sidebar-item" onclick="forzarActualizacion()" style="color:#ff6b35;border-top:1px solid var(--border);margin-top:4px">
     <span class="si-icon">🔄</span><span class="si-label">Actualizar app</span>
-    <span style="font-size:10px;color:var(--muted)">v3.0</span>
+    <span style="font-size:10px;color:var(--muted)">v3.1</span>
   </button>
 
   <div class="sidebar-footer">
@@ -862,7 +862,27 @@ window.IDB = IDB;
 // ═══════════════════════════════════════
 // HELPERS
 // ═══════════════════════════════════════
-function fmt(n){ return '$'+(parseFloat(n)||0).toLocaleString('es-MX',{minimumFractionDigits:0,maximumFractionDigits:0}); }
+// Convierte un monto a número de verdad. Si en Firestore quedó guardado como
+// texto ('500'), "suma + '500'" PEGA el texto ("0500") en lugar de sumar.
+// Valores vacíos o inválidos cuentan como 0.
+function montoNum(v){ const x = Number(v); return Number.isFinite(x) ? x : 0; }
+window.montoNum = montoNum;
+// Deja total y a_cuenta_total como números en una orden recién leída.
+function normalizarOrden(o){ o.total = montoNum(o.total); o.a_cuenta_total = montoNum(o.a_cuenta_total); return o; }
+window.normalizarOrden = normalizarOrden;
+// UNA sola regla para "lo que se debe". Antes había 3 versiones: el grupo por
+// cliente y el badge del menú solo contaban PENDIENTE; el dashboard y Clientes
+// contaban PENDIENTE + EN_PROCESO. Por eso un cliente "En proceso" con saldo
+// salía "✓ Al corriente" en Órdenes y "Debe $X" en Clientes.
+function esPendiente(o){ const e = (o.estado||'').toUpperCase(); return e === 'PENDIENTE' || e === 'EN_PROCESO'; }
+// Saldo de una orden, redondeado a centavos y nunca negativo: un sobrepago
+// no debe RESTAR de lo que deben las demás órdenes.
+function saldoDe(o){ return Math.max(0, Math.round((montoNum(o.total) - montoNum(o.a_cuenta_total)) * 100) / 100); }
+// Suma lo que falta por cobrar de una lista de órdenes.
+function porCobrarDe(lista){ return Math.round(lista.filter(esPendiente).reduce((s,o)=>s+saldoDe(o),0) * 100) / 100; }
+// Muestra centavos solo cuando los hay ($1,500 / $115.42). Antes todo se
+// redondeaba a pesos y en la cotización $100 + $16 daba "$115".
+function fmt(n){ const v = Math.round((parseFloat(n)||0) * 100) / 100; const dec = Number.isInteger(v) ? 0 : 2; return '$'+v.toLocaleString('es-MX',{minimumFractionDigits:dec,maximumFractionDigits:dec}); }
 function esc(s){ if(s==null)return''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#x27;').replace(/\//g,'&#x2F;'); }
 // Argumento seguro para handlers inline (onclick="fn(${jsa(x)})"): el navegador
 // decodifica entidades HTML antes de ejecutar el JS, así que esc() solo no basta.
@@ -889,12 +909,10 @@ function _getMesActual() {
 function _calcFinancialSummary(lista) {
   let totalFac=0, totalGan=0, porCobrar=0;
   lista.forEach(o=>{
-    const t=o.total||0, a=o.a_cuenta_total||0;
     totalGan+=(o.productos||[]).reduce((s,p)=>s+(parseFloat(p.costo)||0)-(parseFloat(p.inversion)||0),0);
-    totalFac+=t;
-    const est=(o.estado||'').toUpperCase();
-    if(est==='PENDIENTE'||est==='EN_PROCESO') porCobrar+=t-a;
+    totalFac+=montoNum(o.total);
   });
+  porCobrar = porCobrarDe(lista);
   return { totalFac, totalGan, porCobrar };
 }
 
@@ -1094,9 +1112,9 @@ async function _processOfflineQueue() {
             const nuevos = (d.abonos||[]).filter(a => !enSrv.has(clave(a)));
             if (!nuevos.length) return;
             const suma = nuevos.reduce((t,a)=>t+(a.monto||0),0);
-            const aCuenta = Math.round(((srv.a_cuenta_total||0) + suma) * 100) / 100;
+            const aCuenta = Math.round((montoNum(srv.a_cuenta_total) + suma) * 100) / 100;
             const upd = { abonos: [...(srv.abonos||[]), ...nuevos], a_cuenta_total: aCuenta };
-            if ((srv.total||0) - aCuenta <= 0.01) upd.estado = 'PAGADO';
+            if (montoNum(srv.total) - aCuenta <= 0.01) upd.estado = 'PAGADO';
             tx.update(ref, upd);
           });
         } else {
@@ -1383,7 +1401,7 @@ function showTab(id, btn) {
 function renderDashboard() {
   const {porCobrar} = _calcFinancialSummary(ordenes);
   let pend=0;
-  ordenes.forEach(o=>{ const e=(o.estado||'').toUpperCase(); if(e==='PENDIENTE'||e==='EN_PROCESO') pend++; });
+  ordenes.forEach(o=>{ if(esPendiente(o)) pend++; });
   document.getElementById('stat-pendiente').textContent=fmt(porCobrar);
   document.getElementById('stat-ordpend').textContent=pend;
   actualizarResumenGastosMes();
@@ -1478,8 +1496,7 @@ function renderPorCliente(lista) {
 
   return keys.map(nombre => {
     const ords = grupos[nombre];
-    const saldoPend = ords.filter(o=>(o.estado||'').toUpperCase()==='PENDIENTE')
-      .reduce((s,o)=>s+(o.total||0)-(o.a_cuenta_total||0), 0);
+    const saldoPend = porCobrarDe(ords);
     const groupId = 'cg_' + hashId(nombre);
     const badgePend = saldoPend > 0
       ? `<span class="cg-badge pending">Por cobrar ${fmt(saldoPend)}</span>`
@@ -1574,8 +1591,7 @@ function ordenesDeCliente(c) {
 function statsCliente(c) {
   const ords = ordenesDeCliente(c);
   const total = ords.reduce((s,o)=>s+(o.total||0),0);
-  const saldo = ords.filter(o=>['PENDIENTE','EN_PROCESO'].includes((o.estado||'').toUpperCase()))
-    .reduce((s,o)=>s+(o.total||0)-(o.a_cuenta_total||0),0);
+  const saldo = porCobrarDe(ords);
   return { count: ords.length, total, saldo, ordenes: ords };
 }
 
@@ -2180,7 +2196,10 @@ function cotIvaActivo() {
 
 function getIvaRateCot() {
   if (!cotIvaActivo()) return 0;
-  return (parseFloat(document.getElementById('c-iva-pct')?.value) || 16) / 100;
+  // Ojo: no usar "|| 16". El 0 de "0% (exento)" cuenta como falso en JS y
+  // se cambiaba por 16. Solo si el valor no es un número se usa 16.
+  const pct = parseFloat(document.getElementById('c-iva-pct')?.value);
+  return (Number.isFinite(pct) ? pct : 16) / 100;
 }
 
 function setIvaCot(activo) {
@@ -2203,7 +2222,8 @@ function recalcCot() {
   const ivaRate=getIvaRateCot();
   const ivaActivo=cotIvaActivo() && ivaRate>0;
   const envio=(parseFloat(document.getElementById('c-envio')?.value)||0)+(parseFloat(document.getElementById('c-otros')?.value)||0);
-  const descMonto=subtotal*descGlobal, base=subtotal-descMonto, iva=ivaActivo?base*ivaRate:0, total=base+iva+envio;
+  const r2=n=>Math.round(n*100)/100; // redondeo a centavos
+  const descMonto=r2(subtotal*descGlobal), base=r2(subtotal-descMonto), iva=ivaActivo?r2(base*ivaRate):0, total=r2(base+iva+envio);
   if(document.getElementById('cr-sub')){
     document.getElementById('cr-sub').textContent=fmt(subtotal);
     document.getElementById('cr-dsc').textContent='-'+fmt(descMonto);
@@ -2949,7 +2969,7 @@ async function cambiarEstado(id, nuevoEstado) {
 function abrirModalAbono(id) {
   const o = ordenes.find(x=>x.id===id);
   if (!o) return;
-  const total = o.total||0, aCuenta = o.a_cuenta_total||0, saldo = total-aCuenta;
+  const saldo = saldoDe(o);
   if (saldo <= 0) { toast('✅ Esta orden ya está saldada'); return; }
   const abonosPrevios = (o.abonos||[]).slice().reverse().map(a =>
     `<div style="display:flex;justify-content:space-between;font-size:13px;padding:6px 0;border-bottom:1px solid var(--border)">
@@ -2965,7 +2985,8 @@ function abrirModalAbono(id) {
     </div>
     <div class="form-group" style="margin-bottom:20px">
       <label class="form-label">Monto del abono</label>
-      <input class="form-input" id="abono-monto" type="number" step="0.01" min="0.01" max="${esc(saldo)}" placeholder="0" value="${esc(saldo)}">
+      <input class="form-input" id="abono-monto" type="number" inputmode="decimal" step="0.01" min="0.01" max="${esc(saldo)}" placeholder="¿Cuánto te dio el cliente?" value="">
+      <button type="button" class="btn btn-ghost btn-sm" style="margin-top:8px" onclick="document.getElementById('abono-monto').value=${jsa(saldo)}">Liquidar todo (${fmt(saldo)})</button>
     </div>
     <div style="display:flex;gap:10px;margin-bottom:${abonosPrevios?'20px':'0'}">
       <button class="btn btn-primary" style="flex:1" onclick="submitAbono(${jsa(id)})">💰 Registrar abono</button>
@@ -2974,6 +2995,9 @@ function abrirModalAbono(id) {
     ${abonosPrevios ? `<div class="form-section">Abonos anteriores</div>${abonosPrevios}` : ''}
   `;
   document.getElementById('modal-cliente').classList.add('open');
+  // El campo empieza vacío: antes venía con el saldo completo y un toque
+  // de más liquidaba la orden aunque el cliente hubiera dado menos.
+  setTimeout(() => document.getElementById('abono-monto')?.focus(), 50);
 }
 
 let _guardandoAbono = false;
@@ -2997,12 +3021,16 @@ async function abonarOrden(id, monto) {
   if (!orden) return false;
   monto = parseFloat(monto);
   if (!monto || monto <= 0) { toast('⚠️ Ingresa un monto válido'); return false; }
-  const total = orden.total || 0;
-  const aCuentaPrevio = orden.a_cuenta_total || 0;
-  const saldoPrevio = total - aCuentaPrevio;
-  if (monto > saldoPrevio + 0.01) { toast('⚠️ El monto excede el saldo pendiente (' + fmt(saldoPrevio) + ')'); return false; }
-
+  // Todo se maneja en centavos exactos: primero se redondea el monto y luego
+  // se compara contra el saldo redondeado, sin "tolerancia" (antes 0.01 de
+  // tolerancia dejaba abonar 100.01 a una orden de 100).
   monto = Math.round(monto * 100) / 100;
+  if (monto <= 0) { toast('⚠️ Ingresa un monto válido'); return false; }
+  const total = montoNum(orden.total);
+  const aCuentaPrevio = montoNum(orden.a_cuenta_total);
+  const saldoPrevio = saldoDe(orden);
+  const aCuentaNuevaLocal = Math.round((aCuentaPrevio + monto) * 100) / 100;
+  if (monto > saldoPrevio) { toast('⚠️ El monto excede el saldo pendiente (' + fmt(saldoPrevio) + ')'); return false; }
   const abono = { monto, fecha: Date.now(), id: 'ab_' + Date.now().toString(36) + Math.random().toString(36).slice(2,6) };
 
   // Aplica el abono localmente (optimista) y registra el ingreso solo si
@@ -3033,11 +3061,11 @@ async function abonarOrden(id, monto) {
         const snap = await tx.get(ref);
         if (!snap.exists()) throw new Error('ORDEN_NO_EXISTE');
         const data = snap.data();
-        const totalSrv = data.total || 0;
-        const aCuentaSrv = data.a_cuenta_total || 0;
-        const saldoSrv = totalSrv - aCuentaSrv;
-        if (monto > saldoSrv + 0.01) throw Object.assign(new Error('SALDO_EXCEDIDO'), { saldoSrv });
-        nuevoACuenta = aCuentaSrv + monto;
+        const totalSrv = montoNum(data.total);
+        const aCuentaSrv = montoNum(data.a_cuenta_total);
+        const saldoSrv = Math.round((totalSrv - aCuentaSrv) * 100) / 100;
+        if (monto > saldoSrv) throw Object.assign(new Error('SALDO_EXCEDIDO'), { saldoSrv });
+        nuevoACuenta = Math.round((aCuentaSrv + monto) * 100) / 100;
         const pasaAPagadoSrv = (totalSrv - nuevoACuenta) <= 0.01 && (data.estado||'').toUpperCase() !== 'PAGADO';
         estadoFinal = pasaAPagadoSrv ? 'PAGADO' : (data.estado || orden.estado);
         const update = { a_cuenta_total: nuevoACuenta, abonos: [...(data.abonos||[]), abono] };
@@ -3068,17 +3096,17 @@ async function abonarOrden(id, monto) {
       // vez de sobrescribir la orden completa con una copia vieja (que
       // borraba abonos/ediciones hechas desde otros dispositivos).
       const { updateDoc, increment, arrayUnion } = window._firebaseModules;
-      const saldaLocal = (total - (aCuentaPrevio + monto)) <= 0.01;
+      const saldaLocal = (total - aCuentaNuevaLocal) <= 0.001;
       const upd = { a_cuenta_total: increment(monto), abonos: arrayUnion(abono) };
       if (saldaLocal) upd.estado = 'PAGADO';
       window._fsEscribir(updateDoc(docOrden(id), upd), 0);
-      const pasaAPagado = _aplicarLocal(aCuentaPrevio + monto, saldaLocal ? 'PAGADO' : orden.estado);
+      const pasaAPagado = _aplicarLocal(aCuentaNuevaLocal, saldaLocal ? 'PAGADO' : orden.estado);
       renderAll();
       toast('☁️ Sin conexión — abono guardado en este dispositivo, se subirá solo' + (pasaAPagado?' (orden PAGADA)':''));
       return true;
     }
   }
-  const pasaAPagado = _aplicarLocal(aCuentaPrevio + monto, (total - (aCuentaPrevio + monto)) <= 0.01 ? 'PAGADO' : orden.estado);
+  const pasaAPagado = _aplicarLocal(aCuentaNuevaLocal, (total - aCuentaNuevaLocal) <= 0.001 ? 'PAGADO' : orden.estado);
   await guardarLocal();
   renderAll();
   toast('💰 Abono registrado: ' + fmt(monto) + (pasaAPagado ? ' — orden PAGADA' : ''));
@@ -3200,7 +3228,7 @@ function updateSidebarStatus() {
     }
   }
   if (dot) dot.style.color = window._useFirebase ? 'var(--green)' : 'var(--muted)';
-  const pend = ordenes.filter(o => (o.estado || '').toUpperCase() === 'PENDIENTE').length;
+  const pend = ordenes.filter(esPendiente).length;
   const badge = document.getElementById('si-pend-badge');
   if (badge) {
     badge.textContent = pend;
@@ -3328,7 +3356,7 @@ function procesarRestaurarJSON(event) {
           for (let i = 0; i < nuevas.length; i += 400) {
             const batch = writeBatch(window._firebaseDb);
             for (const orden of nuevas.slice(i, i + 400)) {
-              const d = {...orden}; const id = d.id; delete d.id;
+              const d = normalizarOrden({...orden}); const id = d.id; delete d.id;
               batch.set(id && !String(id).startsWith('local_') ? docOrden(String(id)) : doc(colOrdenes()), d);
             }
             if ((await window._fsEscribir(batch.commit(), 15000)) === 'pendiente') pendiente = true;
@@ -3341,7 +3369,7 @@ function procesarRestaurarJSON(event) {
         toast(pendiente ? '☁️ Respaldo guardado sin señal — se subirá al volver la conexión' : '✅ ' + nuevas.length + ' órdenes restauradas');
         return;
       }
-      ordenes = nuevas;
+      ordenes = nuevas.map(o => normalizarOrden({...o}));
       await guardarLocal();
       renderAll();
       toast('✅ ' + nuevas.length + ' órdenes restauradas');
