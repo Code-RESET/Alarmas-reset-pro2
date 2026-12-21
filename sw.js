@@ -1,4 +1,4 @@
-const CACHE = 'app-v23';
+const CACHE = 'app-v24';
 const STATIC = [
   './',
   './index.html',
