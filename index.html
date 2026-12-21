@@ -880,7 +880,9 @@ function esPendiente(o){ const e = (o.estado||'').toUpperCase(); return e === 'P
 function saldoDe(o){ return Math.max(0, Math.round((montoNum(o.total) - montoNum(o.a_cuenta_total)) * 100) / 100); }
 // Suma lo que falta por cobrar de una lista de órdenes.
 function porCobrarDe(lista){ return Math.round(lista.filter(esPendiente).reduce((s,o)=>s+saldoDe(o),0) * 100) / 100; }
-function fmt(n){ return '$'+(parseFloat(n)||0).toLocaleString('es-MX',{minimumFractionDigits:0,maximumFractionDigits:0}); }
+// Muestra centavos solo cuando los hay ($1,500 / $115.42). Antes todo se
+// redondeaba a pesos y en la cotización $100 + $16 daba "$115".
+function fmt(n){ const v = Math.round((parseFloat(n)||0) * 100) / 100; const dec = Number.isInteger(v) ? 0 : 2; return '$'+v.toLocaleString('es-MX',{minimumFractionDigits:dec,maximumFractionDigits:dec}); }
 function esc(s){ if(s==null)return''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#x27;').replace(/\//g,'&#x2F;'); }
 // Argumento seguro para handlers inline (onclick="fn(${jsa(x)})"): el navegador
 // decodifica entidades HTML antes de ejecutar el JS, así que esc() solo no basta.
@@ -2220,7 +2222,8 @@ function recalcCot() {
   const ivaRate=getIvaRateCot();
   const ivaActivo=cotIvaActivo() && ivaRate>0;
   const envio=(parseFloat(document.getElementById('c-envio')?.value)||0)+(parseFloat(document.getElementById('c-otros')?.value)||0);
-  const descMonto=subtotal*descGlobal, base=subtotal-descMonto, iva=ivaActivo?base*ivaRate:0, total=base+iva+envio;
+  const r2=n=>Math.round(n*100)/100; // redondeo a centavos
+  const descMonto=r2(subtotal*descGlobal), base=r2(subtotal-descMonto), iva=ivaActivo?r2(base*ivaRate):0, total=r2(base+iva+envio);
   if(document.getElementById('cr-sub')){
     document.getElementById('cr-sub').textContent=fmt(subtotal);
     document.getElementById('cr-dsc').textContent='-'+fmt(descMonto);
@@ -3018,12 +3021,16 @@ async function abonarOrden(id, monto) {
   if (!orden) return false;
   monto = parseFloat(monto);
   if (!monto || monto <= 0) { toast('⚠️ Ingresa un monto válido'); return false; }
-  const total = orden.total || 0;
-  const aCuentaPrevio = orden.a_cuenta_total || 0;
-  const saldoPrevio = total - aCuentaPrevio;
-  if (monto > saldoPrevio + 0.01) { toast('⚠️ El monto excede el saldo pendiente (' + fmt(saldoPrevio) + ')'); return false; }
-
+  // Todo se maneja en centavos exactos: primero se redondea el monto y luego
+  // se compara contra el saldo redondeado, sin "tolerancia" (antes 0.01 de
+  // tolerancia dejaba abonar 100.01 a una orden de 100).
   monto = Math.round(monto * 100) / 100;
+  if (monto <= 0) { toast('⚠️ Ingresa un monto válido'); return false; }
+  const total = montoNum(orden.total);
+  const aCuentaPrevio = montoNum(orden.a_cuenta_total);
+  const saldoPrevio = saldoDe(orden);
+  const aCuentaNuevaLocal = Math.round((aCuentaPrevio + monto) * 100) / 100;
+  if (monto > saldoPrevio) { toast('⚠️ El monto excede el saldo pendiente (' + fmt(saldoPrevio) + ')'); return false; }
   const abono = { monto, fecha: Date.now(), id: 'ab_' + Date.now().toString(36) + Math.random().toString(36).slice(2,6) };
 
   // Aplica el abono localmente (optimista) y registra el ingreso solo si
@@ -3056,9 +3063,9 @@ async function abonarOrden(id, monto) {
         const data = snap.data();
         const totalSrv = montoNum(data.total);
         const aCuentaSrv = montoNum(data.a_cuenta_total);
-        const saldoSrv = totalSrv - aCuentaSrv;
-        if (monto > saldoSrv + 0.01) throw Object.assign(new Error('SALDO_EXCEDIDO'), { saldoSrv });
-        nuevoACuenta = aCuentaSrv + monto;
+        const saldoSrv = Math.round((totalSrv - aCuentaSrv) * 100) / 100;
+        if (monto > saldoSrv) throw Object.assign(new Error('SALDO_EXCEDIDO'), { saldoSrv });
+        nuevoACuenta = Math.round((aCuentaSrv + monto) * 100) / 100;
         const pasaAPagadoSrv = (totalSrv - nuevoACuenta) <= 0.01 && (data.estado||'').toUpperCase() !== 'PAGADO';
         estadoFinal = pasaAPagadoSrv ? 'PAGADO' : (data.estado || orden.estado);
         const update = { a_cuenta_total: nuevoACuenta, abonos: [...(data.abonos||[]), abono] };
@@ -3089,17 +3096,17 @@ async function abonarOrden(id, monto) {
       // vez de sobrescribir la orden completa con una copia vieja (que
       // borraba abonos/ediciones hechas desde otros dispositivos).
       const { updateDoc, increment, arrayUnion } = window._firebaseModules;
-      const saldaLocal = (total - (aCuentaPrevio + monto)) <= 0.01;
+      const saldaLocal = (total - aCuentaNuevaLocal) <= 0.001;
       const upd = { a_cuenta_total: increment(monto), abonos: arrayUnion(abono) };
       if (saldaLocal) upd.estado = 'PAGADO';
       window._fsEscribir(updateDoc(docOrden(id), upd), 0);
-      const pasaAPagado = _aplicarLocal(aCuentaPrevio + monto, saldaLocal ? 'PAGADO' : orden.estado);
+      const pasaAPagado = _aplicarLocal(aCuentaNuevaLocal, saldaLocal ? 'PAGADO' : orden.estado);
       renderAll();
       toast('☁️ Sin conexión — abono guardado en este dispositivo, se subirá solo' + (pasaAPagado?' (orden PAGADA)':''));
       return true;
     }
   }
-  const pasaAPagado = _aplicarLocal(aCuentaPrevio + monto, (total - (aCuentaPrevio + monto)) <= 0.01 ? 'PAGADO' : orden.estado);
+  const pasaAPagado = _aplicarLocal(aCuentaNuevaLocal, (total - aCuentaNuevaLocal) <= 0.001 ? 'PAGADO' : orden.estado);
   await guardarLocal();
   renderAll();
   toast('💰 Abono registrado: ' + fmt(monto) + (pasaAPagado ? ' — orden PAGADA' : ''));
