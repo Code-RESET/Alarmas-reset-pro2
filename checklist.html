@@ -33,8 +33,43 @@ window._authPendiente = true;
   window.addEventListener('unhandledrejection', e => avisar((e.reason && (e.reason.message || e.reason.code)) || e.reason));
 })();
 
+  // FIX: esta página registraba sw.js?v=14 mientras index.html ya iba en
+  // ?v=16 (mismo archivo, mismo scope -- el query solo es cache-busting
+  // para el navegador, no afecta cuál service worker controla la página,
+  // pero es confuso al depurar). Además, index.html ya avisa con un banner
+  // cuando hay una versión nueva del Service Worker; aquí no existía ese
+  // aviso -- si el dueño vive en checklist.html, nunca se enteraba.
   if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => navigator.serviceWorker.register('sw.js?v=14').catch(e => console.warn('SW error:', e)));
+    window.addEventListener('load', async () => {
+      try {
+        const reg = await navigator.serviceWorker.register('sw.js?v=16');
+        reg.addEventListener('updatefound', () => {
+          const newWorker = reg.installing;
+          if (!newWorker) return;
+          newWorker.addEventListener('statechange', () => {
+            if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+              const banner = document.getElementById('update-banner');
+              if (banner) banner.classList.add('show');
+            }
+          });
+        });
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (window._swUpdating) location.reload();
+        });
+      } catch(e) { console.warn('SW error:', e); }
+    });
+  }
+  async function aplicarActualizacion() {
+    const banner = document.getElementById('update-banner');
+    if (banner) banner.classList.remove('show');
+    window._swUpdating = true;
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.getRegistration();
+      if (reg && reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+      else location.reload();
+    } else {
+      location.reload();
+    }
   }
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -584,9 +619,18 @@ body::before{
 .hist-col-val.red{color:var(--orange);}
 .hist-col-val.gold{color:var(--gold);}
 .hist-empty{text-align:center;padding:32px;color:var(--muted);font-size:12px;line-height:1.8;}
+.update-banner{display:none;align-items:center;gap:10px;background:rgba(0,229,200,.1);border:1px solid rgba(0,229,200,.3);border-radius:10px;padding:10px 14px;margin:10px 16px;font-size:13px;color:var(--cyan);font-weight:600;}
+.update-banner.show{display:flex;}
 </style>
 </head>
 <body>
+
+<!-- BANNER ACTUALIZACIÓN DISPONIBLE -->
+<div class="update-banner" id="update-banner">
+  <span>🚀 Nueva versión disponible</span>
+  <button style="background:var(--orange);color:#fff;border:none;border-radius:8px;padding:6px 14px;font-weight:700;cursor:pointer" onclick="aplicarActualizacion()">Actualizar</button>
+  <button style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:18px;line-height:1" onclick="document.getElementById('update-banner').classList.remove('show')">✕</button>
+</div>
 
 <div id="app-root">
 
@@ -1969,18 +2013,14 @@ function checkAndRotateMonth() {
     current = {mes:currentKey,ganancia:0,inversion:0,movimientos:[]};
     saveFinCurrent(current);
   } else if (current.mes !== currentKey) {
-    // Mes anterior → archivar automáticamente (conserva movimientos individuales)
-    const hist = loadFinHistorial();
-    if (!hist.some(h=>h.mes===current.mes)) {
-      hist.unshift({
-        mes: current.mes,
-        ganancia: current.ganancia||0,
-        inversion: current.inversion||0,
-        movimientos: (current.movimientos||[]).slice(0,200), // conserva historial de movimientos
-        cerradoEn: new Date().toISOString()
-      });
-      saveFinHistorial(hist);
-    }
+    // FIX: antes, si otro dispositivo ya había archivado este mes en
+    // fin_historial (sincronizado por Firestore), el "if (!hist.some(...))"
+    // se saltaba el archivado por completo y los movimientos propios de
+    // ESTE dispositivo que el otro nunca vio (capturados offline, por
+    // ejemplo) se tiraban sin fusionar. _archivarMesPerdido() ya resuelve
+    // esto correctamente para el caso de mergeFinCurrent (fusiona por
+    // _claveMov y suma deltas sin duplicar); se reutiliza aquí también.
+    _archivarMesPerdido(current);
     current = {mes:currentKey,ganancia:0,inversion:0,movimientos:[]};
     saveFinCurrent(current);
   }
