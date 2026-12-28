@@ -1397,31 +1397,42 @@ function toggleAddForm(panel) {
   if (open) document.getElementById('custom-input-'+panel)?.focus();
 }
 
+// FIX: usa Date.now() como ID y no tenía bandera de "guardando en curso"
+// (a diferencia de index.html, que sí protege submitOrden/submitAbono/etc.
+// contra esto) -- dos toques rápidos en "+ Agregar" creaban dos ítems
+// duplicados reales en Firestore, visibles para todos los dispositivos.
+let _guardandoCustomItem = {};
 async function addCustomItem(panel) {
+  if (_guardandoCustomItem[panel]) return;
   const inp = document.getElementById('custom-input-'+panel);
   if (!inp) return;
   const val = inp.value.trim();
   if (!val) { inp.focus(); return; }
-  const itemId = Date.now();
-  const newItem = { id: itemId, label: val };
-  inp.value = '';
+  _guardandoCustomItem[panel] = true;
+  try {
+    const itemId = Date.now();
+    const newItem = { id: itemId, label: val };
+    inp.value = '';
 
-  if (_useFirebase && window._db && window._uid) {
-    try {
-      const { doc, setDoc } = window._fs;
-      const docId = panel + '_' + itemId;
-      await setDoc(doc(window._db, 'usuarios', window._uid, 'checklist_custom_items', docId), { panel, ...newItem, createdAt: itemId });
-      // onSnapshot actualizará _customCache y re-renderizará
-    } catch(e) {
-      console.error(e);
+    if (_useFirebase && window._db && window._uid) {
+      try {
+        const { doc, setDoc } = window._fs;
+        const docId = panel + '_' + itemId;
+        await setDoc(doc(window._db, 'usuarios', window._uid, 'checklist_custom_items', docId), { panel, ...newItem, createdAt: itemId });
+        // onSnapshot actualizará _customCache y re-renderizará
+      } catch(e) {
+        console.error(e);
+        const items = loadCustomItems(panel); items.push(newItem); saveCustomItems(panel, items);
+        renderCustomItems(panel); updateProgress(panel);
+      }
+    } else {
       const items = loadCustomItems(panel); items.push(newItem); saveCustomItems(panel, items);
       renderCustomItems(panel); updateProgress(panel);
     }
-  } else {
-    const items = loadCustomItems(panel); items.push(newItem); saveCustomItems(panel, items);
-    renderCustomItems(panel); updateProgress(panel);
+    inp.focus();
+  } finally {
+    _guardandoCustomItem[panel] = false;
   }
-  inp.focus();
 }
 
 async function deleteCustomItem(panel, id) {
@@ -1479,14 +1490,32 @@ function esc(s) {
 function jsa(v) { return esc(JSON.stringify(v==null?null:v)); }
 
 // ── BUILD DYNAMIC TABS & PANELS ──
+// FIX: antes borraba y reconstruía TODOS los tabs/paneles dinámicos cada vez
+// que llegaba cualquier cambio del catálogo (onSnapshot de checklist_services
+// se dispara con cualquier servicio agregado o eliminado por cualquier
+// persona del equipo, no solo el propio). Si un técnico estaba a la mitad de
+// llenar el panel de "Instalación de alarma" y otro agregaba un servicio
+// nuevo desde su celular, el panel completo se destruía y recreaba en blanco
+// -- perdía nombre/teléfono/vehículo, las opciones marcadas y lo escrito en
+// "ítem personalizado", sin aviso. Ahora solo se agregan los paneles nuevos y
+// se quitan los de servicios ya eliminados; los que siguen existiendo no se
+// tocan.
 function buildDynamicTabs() {
   const services = loadServices();
   const tabsScroll = document.querySelector('.tabs-scroll');
   const addTab = document.getElementById('tab-agregar');
-  document.querySelectorAll('.tab-dynamic').forEach(el => el.remove());
-  document.querySelectorAll('.panel-dynamic').forEach(el => el.remove());
+  const idsVivos = new Set(services.map(s => String(s.id)));
+  document.querySelectorAll('.tab-dynamic').forEach(el => {
+    const id = el.id.replace('tab-extra-', '');
+    if (!idsVivos.has(id)) el.remove();
+  });
+  document.querySelectorAll('.panel-dynamic').forEach(el => {
+    const id = el.id.replace('panel-extra-', '');
+    if (!idsVivos.has(id)) el.remove();
+  });
 
   services.forEach(svc => {
+    if (document.getElementById('panel-extra-'+svc.id)) return; // ya existe, no tocar
     const tab = document.createElement('div');
     tab.className = 'tab tab-dynamic';
     tab.id = 'tab-extra-'+svc.id;
@@ -1731,39 +1760,49 @@ function renderOptionsPreview() {
   ).join('');
 }
 
+// FIX: misma protección que addCustomItem() -- usa Date.now() como ID sin
+// bandera de "guardando en curso", así que dos toques rápidos en "Guardar
+// servicio" creaban dos categorías de servicio duplicadas reales.
+let _guardandoService = false;
 async function saveService() {
+  if (_guardandoService) return;
   const name = document.getElementById('new_service_name').value.trim();
   const icon = document.getElementById('new_service_icon').value.trim() || '🔧';
   if(!name || pendingOptions.length===0){
     alert('Escribe el nombre y agrega al menos una opción.');
     return;
   }
-  const id = Date.now();
-  const svc = { id, name, icon, options:[...pendingOptions], createdAt: id };
+  _guardandoService = true;
+  try {
+    const id = Date.now();
+    const svc = { id, name, icon, options:[...pendingOptions], createdAt: id };
 
-  if (_useFirebase && window._db && window._uid) {
-    try {
-      const { doc, setDoc } = window._fs;
-      await setDoc(doc(window._db, 'usuarios', window._uid, 'checklist_services', String(id)), svc);
-      // onSnapshot actualizará _servicesCache y re-renderizará
-    } catch(e) {
-      console.error(e);
-      // fallback local
+    if (_useFirebase && window._db && window._uid) {
+      try {
+        const { doc, setDoc } = window._fs;
+        await setDoc(doc(window._db, 'usuarios', window._uid, 'checklist_services', String(id)), svc);
+        // onSnapshot actualizará _servicesCache y re-renderizará
+      } catch(e) {
+        console.error(e);
+        // fallback local
+        const arr = loadServices(); arr.push(svc); saveServices(arr);
+        buildDynamicTabs(); renderSavedList();
+      }
+    } else {
       const arr = loadServices(); arr.push(svc); saveServices(arr);
       buildDynamicTabs(); renderSavedList();
     }
-  } else {
-    const arr = loadServices(); arr.push(svc); saveServices(arr);
-    buildDynamicTabs(); renderSavedList();
-  }
 
-  document.getElementById('new_service_name').value='';
-  document.getElementById('new_service_icon').value='';
-  pendingOptions=[];
-  renderOptionsPreview();
-  // En modo Firebase el panel se crea cuando llega el onSnapshot; en local ya existe
-  if (document.getElementById('panel-extra-'+id)) showTab('extra-'+id);
-  else setTimeout(() => showTab('extra-'+id), 800);
+    document.getElementById('new_service_name').value='';
+    document.getElementById('new_service_icon').value='';
+    pendingOptions=[];
+    renderOptionsPreview();
+    // En modo Firebase el panel se crea cuando llega el onSnapshot; en local ya existe
+    if (document.getElementById('panel-extra-'+id)) showTab('extra-'+id);
+    else setTimeout(() => showTab('extra-'+id), 800);
+  } finally {
+    _guardandoService = false;
+  }
 }
 
 async function deleteServiceFromTab(id) {
@@ -1849,10 +1888,46 @@ function _claveMov(m) { return [m.id, m.tipo, m.monto, m.desc].join('|'); }
 function _ultimoReset(c) {
   return Math.max(c.clearTs || 0, ...(c.movimientos||[]).filter(m => m.tipo === 'reset').map(m => m.id || 0));
 }
+// FIX: cuando local.mes y remoto.mes no coincidían, esto devolvía entero el
+// lado del mes "mayor" y tiraba el otro sin dejar rastro -- si un técnico
+// capturaba movimientos sin señal cerca de fin de mes y otro dispositivo ya
+// había rotado al mes siguiente, esos movimientos desaparecían en silencio
+// (nunca se archivaban en fin_historial). Ahora se archivan antes de
+// descartar el lado perdedor, fusionando con lo que ya hubiera en el
+// historial para ese mes (misma lógica de deduplicar por _claveMov que ya
+// se usa para el mes actual).
+function _archivarMesPerdido(entrada) {
+  if (!entrada || !entrada.mes || !(entrada.movimientos||[]).length) return;
+  const hist = loadFinHistorial();
+  const idx = hist.findIndex(h => h.mes === entrada.mes);
+  const existente = idx >= 0 ? hist[idx] : null;
+  const vistos = new Set((existente?.movimientos||[]).map(_claveMov));
+  const nuevos = (entrada.movimientos||[]).filter(m => !vistos.has(_claveMov(m)));
+  if (!nuevos.length) return;
+  const movimientos = [...(existente?.movimientos||[]), ...nuevos]
+    .sort((a,b) => (b.id||0) - (a.id||0)).slice(0, 200);
+  // Los totales NO se recalculan sumando sobre `movimientos`: ese arreglo se
+  // trunca a 200 (igual que en registrarMovimiento/checkAndRotateMonth), así
+  // que un mes con más de 200 movimientos se subestimaría. `entrada.ganancia`
+  // / `entrada.inversion` son los acumulados reales (se incrementan en cada
+  // registrarMovimiento sin importar el tope del arreglo) -- se usan como
+  // base, sumando solo lo nuevo si ya había una entrada archivada para el mes.
+  const deltaGanancia = nuevos.filter(m => m.tipo === 'ganancia').reduce((s,m) => s + (m.monto||0), 0);
+  const deltaInversion = nuevos.filter(m => m.tipo === 'inversion').reduce((s,m) => s + (m.monto||0), 0);
+  const ganancia = existente ? (existente.ganancia||0) + deltaGanancia : (entrada.ganancia||0);
+  const inversion = existente ? (existente.inversion||0) + deltaInversion : (entrada.inversion||0);
+  const nuevaEntrada = { mes: entrada.mes, ganancia, inversion, movimientos, cerradoEn: existente?.cerradoEn || new Date().toISOString() };
+  if (idx >= 0) hist[idx] = nuevaEntrada; else hist.unshift(nuevaEntrada);
+  saveFinHistorial(hist);
+}
 function mergeFinCurrent(local, remoto) {
   if (!local || !local.mes) return remoto;
   if (!remoto || !remoto.mes) return local;
-  if (local.mes !== remoto.mes) return local.mes > remoto.mes ? local : remoto;
+  if (local.mes !== remoto.mes) {
+    const [mayor, menor] = local.mes > remoto.mes ? [local, remoto] : [remoto, local];
+    _archivarMesPerdido(menor);
+    return mayor;
+  }
   const rL = _ultimoReset(local), rR = _ultimoReset(remoto);
   const base = rR > rL ? remoto : local;
   const otro = base === local ? remoto : local;
