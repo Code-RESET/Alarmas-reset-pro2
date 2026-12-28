@@ -5,7 +5,7 @@
   "scripts": {
     "test": "npm run test:functions && npm run test:emuladores",
     "test:functions": "node functions.test.cjs",
-    "test:emuladores": "firebase --config ../firebase.json emulators:exec --only firestore,auth --project alarmas-reset-e3484 \"node rules.test.mjs && node e2e.test.cjs\""
+    "test:emuladores": "firebase --config ../firebase.json emulators:exec --only firestore,auth --project alarmas-reset-e3484 \"node rules.test.mjs && node rules-validacion.test.mjs && node e2e.test.cjs\""
   },
   "devDependencies": {
     "@firebase/rules-unit-testing": "^3.0.0",
