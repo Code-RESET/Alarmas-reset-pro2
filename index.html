@@ -3277,7 +3277,12 @@ function _doExportExcel() {
 function respaldoJSON() {
   closeSidebar();
   if (!ordenes.length) { toast('⚠️ No hay órdenes para respaldar'); return; }
-  const data = JSON.stringify({ fecha: new Date().toISOString(), version: '2.0', ordenes }, null, 2);
+  // FIX: antes solo guardaba 'ordenes' pero avisaba "Respaldo descargado" como
+  // si fuera completo -- si se perdía Firestore, clientes y gastos no volvían.
+  const data = JSON.stringify({
+    fecha: new Date().toISOString(), version: '2.1',
+    ordenes, clientes: window.clientes||[], gastos: window.gastos||[]
+  }, null, 2);
   const blob = new Blob([data], { type: 'application/json;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -3285,7 +3290,7 @@ function respaldoJSON() {
   a.download = 'AlarmasReset-Respaldo-' + new Date().toISOString().split('T')[0] + '.json';
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 5000);
-  toast('✅ Respaldo JSON descargado');
+  toast('✅ Respaldo descargado (órdenes, clientes y gastos)');
 }
 
 async function cerrarSesionApp() {
@@ -3304,6 +3309,24 @@ function restaurarJSON() {
   document.getElementById('json-restore-input').click();
 }
 
+// Restaura un arreglo de documentos a Firestore con el mismo ID que traía
+// el respaldo (setDoc): restaurar dos veces el mismo archivo no duplica.
+// Devuelve true si alguna escritura quedó pendiente de subir (sin señal).
+async function _restaurarColeccionNube(items, colFn, docFn) {
+  if (!items.length) return false;
+  const { writeBatch, doc } = window._firebaseModules;
+  let pendiente = false;
+  for (let i = 0; i < items.length; i += 400) {
+    const batch = writeBatch(window._firebaseDb);
+    for (const item of items.slice(i, i + 400)) {
+      const d = {...item}; const id = d.id; delete d.id;
+      batch.set(id && !String(id).startsWith('local_') ? docFn(String(id)) : doc(colFn()), d);
+    }
+    if ((await window._fsEscribir(batch.commit(), 15000)) === 'pendiente') pendiente = true;
+  }
+  return pendiente;
+}
+
 function procesarRestaurarJSON(event) {
   const file = event.target.files[0];
   if (!file) return;
@@ -3314,37 +3337,38 @@ function procesarRestaurarJSON(event) {
       const data = JSON.parse(e.target.result);
       const nuevas = data.ordenes || (Array.isArray(data) ? data : null);
       if (!nuevas || !Array.isArray(nuevas)) { toast('⚠️ Formato de archivo inválido'); return; }
+      // FIX: respaldoJSON() ahora también guarda clientes y gastos (antes
+      // solo órdenes) -- esta función ya debe saber restaurarlos también,
+      // si no el respaldo "completo" seguiría sin poder recuperarse completo.
+      const nuevosClientes = Array.isArray(data.clientes) ? data.clientes : [];
+      const nuevosGastos = Array.isArray(data.gastos) ? data.gastos : [];
+      const partes = [nuevas.length + ' órdenes'];
+      if (nuevosClientes.length) partes.push(nuevosClientes.length + ' clientes');
+      if (nuevosGastos.length) partes.push(nuevosGastos.length + ' gastos');
       const enNube = !!(window._useFirebase && window._firebaseDb && window._uid);
       const ok = await confirmarAccion('Restaurar respaldo',
-        '¿Restaurar ' + nuevas.length + ' órdenes? Las órdenes del archivo sobrescriben a las que tengan el mismo ID; las demás órdenes actuales se conservan.',
+        '¿Restaurar ' + partes.join(', ') + '? Lo que traiga el archivo sobrescribe lo que tenga el mismo ID; lo demás se conserva.',
         '📂', 'Restaurar');
       if (!ok) return;
       if (enNube) {
-        // Mismo ID que en el respaldo (setDoc): restaurar dos veces el mismo
-        // archivo ya no duplica órdenes. Se avisa solo al terminar.
-        const { writeBatch, doc } = window._firebaseModules;
-        let pendiente = false;
         try {
-          for (let i = 0; i < nuevas.length; i += 400) {
-            const batch = writeBatch(window._firebaseDb);
-            for (const orden of nuevas.slice(i, i + 400)) {
-              const d = {...orden}; const id = d.id; delete d.id;
-              batch.set(id && !String(id).startsWith('local_') ? docOrden(String(id)) : doc(colOrdenes()), d);
-            }
-            if ((await window._fsEscribir(batch.commit(), 15000)) === 'pendiente') pendiente = true;
-          }
+          const p1 = await _restaurarColeccionNube(nuevas, colOrdenes, docOrden);
+          const p2 = await _restaurarColeccionNube(nuevosClientes, colClientes, docCliente);
+          const p3 = await _restaurarColeccionNube(nuevosGastos, colGastos, docGasto);
+          const pendiente = p1 || p2 || p3;
+          toast(pendiente ? '☁️ Respaldo guardado sin señal — se subirá al volver la conexión' : '✅ ' + partes.join(', ') + ' restaurados');
         } catch(err) {
           console.error(err);
           toast('⚠️ No se pudo restaurar en la nube: ' + (err.code || err.message || err));
-          return;
         }
-        toast(pendiente ? '☁️ Respaldo guardado sin señal — se subirá al volver la conexión' : '✅ ' + nuevas.length + ' órdenes restauradas');
         return;
       }
       ordenes = nuevas;
       await guardarLocal();
+      if (nuevosClientes.length) { window.clientes = nuevosClientes; guardarClientesLocal(); }
+      if (nuevosGastos.length) { window.gastos = nuevosGastos; guardarGastosLocal(); renderGastos(); }
       renderAll();
-      toast('✅ ' + nuevas.length + ' órdenes restauradas');
+      toast('✅ ' + partes.join(', ') + ' restaurados');
     } catch(err) {
       toast('⚠️ Error al leer el archivo: ' + err.message);
     }
