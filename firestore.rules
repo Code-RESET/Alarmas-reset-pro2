@@ -29,12 +29,125 @@ service cloud.firestore {
         && exists(/databases/$(database)/documents/permitidos/$(request.auth.uid));
     }
 
-    // Datos de la app: todos los dispositivos siguen compartiendo la misma
-    // ruta (usuarios/compartido/...), pero ahora solo con sesión iniciada y
-    // cuenta autorizada. Antes: `if true` (abierto a cualquiera en internet).
-    // Las Cloud Functions usan el Admin SDK y no pasan por estas reglas.
-    match /usuarios/{document=**} {
-      allow read, write: if autorizado();
+    // ── Validación de forma por colección ──
+    // Objetivo: que una cuenta autorizada ya no pueda escribir cualquier
+    // forma de documento (antes: "allow read, write: if autorizado();" sin
+    // ningún chequeo). Se valida tipo y presencia de los campos que la app
+    // SIEMPRE escribe en cada colección (confirmado leyendo cada setDoc/
+    // updateDoc/addDoc real del código, incluyendo altas, ediciones
+    // parciales -abonos, cambios de estado- y la restauración desde JSON).
+    // Deliberadamente NO se usa hasOnly(): eso rechazaría cualquier campo
+    // futuro que la app aún no escribe hoy, con más riesgo de romper algo
+    // que el que corrige. Tampoco se valida el contenido de arreglos
+    // anidados (productos[], abonos[], movimientos[]) campo por campo: el
+    // lenguaje de reglas de Firestore no tiene forma práctica de iterar
+    // listas de longitud variable, así que solo se exige que sean listas.
+    function esDinero(v) { return v is number && v >= 0; }
+
+    match /usuarios/{uid}/ordenes/{id} {
+      allow read, delete: if autorizado();
+      allow create, update: if autorizado() && validOrden(request.resource.data);
+      function validOrden(d) {
+        return d.vehiculo is string && d.vehiculo.size() > 0
+          && d.cliente is string
+          && d.telefono is string
+          && (!('cliente_id' in d) || d.cliente_id == null || d.cliente_id is string)
+          && d.fecha_instalacion is string
+          && d.fecha_pago is string
+          && esDinero(d.total)
+          && esDinero(d.a_cuenta_total)
+          && d.estado in ['PENDIENTE', 'EN_PROCESO', 'PAGADO', 'TERMO']
+          && d.recordatorios is string
+          && d.productos is list && d.productos.size() > 0
+          && d.fecha_creacion is number
+          && (!('abonos' in d) || d.abonos is list);
+      }
     }
+
+    match /usuarios/{uid}/clientes/{id} {
+      allow read, delete: if autorizado();
+      allow create, update: if autorizado() && validCliente(request.resource.data);
+      function validCliente(d) {
+        return d.nombre is string && d.nombre.size() > 0
+          && d.telefono is string
+          && d.email is string
+          && d.notas is string
+          && d.fecha_creacion is number
+          && d.nombre_lower is string;
+      }
+    }
+
+    match /usuarios/{uid}/gastos/{id} {
+      allow read, delete: if autorizado();
+      allow create, update: if autorizado() && validGasto(request.resource.data);
+      function validGasto(d) {
+        return d.concepto is string && d.concepto.size() > 0
+          && esDinero(d.monto) && d.monto > 0
+          && d.fecha is number;
+      }
+    }
+
+    match /usuarios/{uid}/ordenes_archivadas/{id} {
+      allow read, delete: if autorizado();
+      allow create, update: if autorizado() && validArchivado(request.resource.data);
+      function validArchivado(d) {
+        return d.mes is string
+          && d.ordenes is list && d.ordenes.size() > 0
+          && d.archivadasEn is string
+          && esDinero(d.total);
+      }
+    }
+
+    match /usuarios/{uid}/checklist_services/{id} {
+      allow read, delete: if autorizado();
+      allow create, update: if autorizado() && validServicio(request.resource.data);
+      function validServicio(d) {
+        return d.id is number
+          && d.name is string && d.name.size() > 0
+          && d.icon is string
+          && d.options is list
+          && d.createdAt is number;
+      }
+    }
+
+    match /usuarios/{uid}/checklist_custom_items/{id} {
+      allow read, delete: if autorizado();
+      allow create, update: if autorizado() && validItemPersonalizado(request.resource.data);
+      function validItemPersonalizado(d) {
+        return d.panel is string && d.panel.size() > 0
+          && d.id is number
+          && d.label is string && d.label.size() > 0
+          && d.createdAt is number;
+      }
+    }
+
+    match /usuarios/{uid}/finanzas/datos {
+      allow read, delete: if autorizado();
+      allow create, update: if autorizado() && validFinanzas(request.resource.data);
+      function validFinanzas(d) {
+        return d.current is map
+          && d.current.mes is string
+          && d.current.ganancia is number
+          && d.current.inversion is number
+          && d.current.movimientos is list
+          && d.historial is list;
+      }
+    }
+
+    match /usuarios/{uid}/fcm_tokens/{token} {
+      allow read, delete: if autorizado();
+      allow create, update: if autorizado() && validFcmToken(request.resource.data);
+      function validFcmToken(d) {
+        return d.token is string
+          && d.ua is string
+          && d.fecha is number;
+      }
+    }
+
+    // Cualquier otra ruta bajo usuarios/{uid}/... que no esté listada arriba
+    // (p. ej. "citas", definida en firestore-paths.js pero sin ningún punto
+    // de la app que la use hoy) queda cerrada por omisión -- antes había un
+    // único "match /usuarios/{document=**}" que la dejaba abierta igual que
+    // todo lo demás, sin validar nada.
   }
 }

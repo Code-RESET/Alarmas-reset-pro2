@@ -19,7 +19,7 @@ await t('cuenta no autorizada no borra', assertFails(deleteDoc(doc(extra, 'usuar
 await t('no autorizada no se auto-autoriza', assertFails(setDoc(doc(extra, 'permitidos/intruso'), { a:1 })));
 await t('no autorizada lee su permitidos (vacío)', assertSucceeds(getDoc(doc(extra, 'permitidos/intruso'))));
 await t('autorizada lee', assertSucceeds(getDoc(doc(ok, 'usuarios/compartido/ordenes/o1'))));
-await t('autorizada escribe', assertSucceeds(setDoc(doc(ok, 'usuarios/compartido/gastos/g1'), { monto: 5 })));
+await t('autorizada escribe', assertSucceeds(setDoc(doc(ok, 'usuarios/compartido/gastos/g1'), { concepto: 'Prueba', monto: 5, fecha: Date.now() })));
 await t('autorizada no lee permitidos de otro', assertFails(getDoc(doc(ok, 'permitidos/intruso'))));
 await t('autorizada no edita permitidos', assertFails(setDoc(doc(ok, 'permitidos/dueno'), { x:1 })));
 await t('colección vieja cerrada', assertFails(getDoc(doc(ok, 'ordenes/o1'))));
