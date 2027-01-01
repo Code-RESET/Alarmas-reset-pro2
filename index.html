@@ -1367,6 +1367,7 @@ function showTab(id, btn) {
   }
   if (id === 'nueva') {
     editandoId = null;
+    _editBase = null;
     mountOrdenForm(null, 'nueva');
   }
   if (id==='cotizaciones') {
@@ -2017,6 +2018,13 @@ async function submitOrden() {
     };
     if (editandoId) orden.id = editandoId;
     const res = await guardarOrden(orden, editandoId ? _editBase : null);
+    // FIX: _registrarIngresoOrden() solo se llamaba desde cambiarEstado() y
+    // abonarOrden() -- una orden creada directamente como "Pagado" (o
+    // editada para pasarla a "Pagado" desde el selector de estado del
+    // formulario, sin usar el botón de cambiar estado) nunca alimentaba el
+    // tablero de Finanzas, subestimando la ganancia real del mes.
+    const yaEraPagado = editandoId ? (_editBase && _editBase.estado === 'PAGADO') : false;
+    if (orden.estado === 'PAGADO' && !yaEraPagado) _registrarIngresoOrden(orden);
     if (activeFormMount === 'modal') cerrarModal();
     else {
       document.getElementById('form-nueva-wrapper').innerHTML = '';
@@ -2032,6 +2040,7 @@ async function submitOrden() {
 // MODAL
 function abrirModalNueva() {
   editandoId = null;
+  _editBase = null;
   document.getElementById('modal-title').textContent = 'Nueva Orden';
   mountOrdenForm(null, 'modal');
 }
@@ -2047,7 +2056,12 @@ function cerrarModal() {
   document.getElementById('modal-orden').classList.remove('open');
   document.getElementById('modal-body').innerHTML = '';
   if (activeFormMount === 'modal') activeFormMount = null;
+  // FIX (higiene de estado): editandoId ya se limpiaba aquí, pero _editBase
+  // no -- quedaba un _editBase "fantasma" de la edición anterior en memoria
+  // tras cerrar el modal sin guardar. Hoy no causaba bug visible porque todo
+  // lo que lee _editBase está condicionado por editandoId, pero es frágil.
   editandoId = null;
+  _editBase = null;
 }
 
 // ═══════════════════════════════════════
@@ -2337,6 +2351,14 @@ function initAppData() {
   cargarHistorialOrdenes();
   setTimeout(checkAndRotateMonthOrders, 1200);
   setTimeout(initOnboarding, 800);
+  // FIX: manifest.json define accesos directos ("Nueva Orden" / "Dashboard")
+  // a ?action=nueva / ?action=dashboard, pero nada leía location.search --
+  // ambos abrían la app igual, en el dashboard por defecto. El acceso
+  // directo "Nueva Orden" instalado en la pantalla de inicio no hacía lo
+  // que prometía.
+  const accion = new URLSearchParams(location.search).get('action');
+  if (accion === 'nueva') setTimeout(() => abrirModalNueva(), 400);
+  else if (accion === 'dashboard') navTo('dashboard');
   // Capturar resultado de loginRedirect de MSAL (iOS Safari)
   M365.getInstance().then(inst => {
     inst.handleRedirectPromise().then(resp => {
@@ -3106,7 +3128,46 @@ function _registrarIngresoOrden(orden) {
     if (current.movimientos.length > 200) current.movimientos = current.movimientos.slice(0,200);
     current.ganancia = (current.ganancia||0) + monto;
     localStorage.setItem('fin_current', JSON.stringify(current));
+    _syncFinToFirebaseDesdeIndex();
   } catch(e) { console.warn('_registrarIngresoOrden:', e); }
+}
+
+// FIX: el ingreso que registra _registrarIngresoOrden() solo vivía en el
+// localStorage de ESTE dispositivo. La función que lo sube a Firestore
+// (_syncFinToFirebase) solo existe en checklist.html -- una página aparte,
+// con su propio `window` (no se comparte en memoria entre pestañas/páginas,
+// solo localStorage y Firestore) -- y solo se dispara por acciones hechas
+// ahí. Si el dueño usa sobre todo index.html y nunca abre checklist.html
+// ese mes, el ingreso nunca llegaba a la nube: otros dispositivos no lo
+// veían en su tablero de Finanzas, sin ningún aviso.
+// Se sube el doc completo (current + historial) en vez de un merge parcial
+// para no depender de que Firestore ya tenga un documento previo: las
+// reglas de Firestore exigen que 'historial' esté presente siempre.
+// FIX: la primera versión hacía getDoc() y luego setDoc() por separado (sin
+// transacción) -- si checklist.html escribía un historial más nuevo justo
+// entre esas dos llamadas, este setDoc lo pisaba con el historial viejo que
+// ya se había leído (lost update, silencioso). Con runTransaction, Firestore
+// aborta y reintenta la transacción si detecta que el documento cambió
+// entre la lectura y la escritura, así que ya no hay ventana de carrera.
+let _finSyncTimerIndex = null;
+function _syncFinToFirebaseDesdeIndex() {
+  if (!window._useFirebase || !window._firebaseDb || !window._uid) return;
+  clearTimeout(_finSyncTimerIndex);
+  _finSyncTimerIndex = setTimeout(async () => {
+    try {
+      const { doc, runTransaction } = window._firebaseModules;
+      const ref = doc(window._firebaseDb, 'usuarios', window._uid, 'finanzas', 'datos');
+      const current = JSON.parse(localStorage.getItem('fin_current') || 'null');
+      if (!current) return;
+      await runTransaction(window._firebaseDb, async tx => {
+        const snap = await tx.get(ref);
+        const historial = (snap.exists() && Array.isArray(snap.data().historial))
+          ? snap.data().historial
+          : JSON.parse(localStorage.getItem('fin_historial') || '[]');
+        tx.set(ref, { current, historial });
+      });
+    } catch(e) { console.warn('Finanzas sync (index.html):', e); }
+  }, 500);
 }
 
 // ═══════════════════════════════════════
@@ -3279,9 +3340,21 @@ function respaldoJSON() {
   if (!ordenes.length) { toast('⚠️ No hay órdenes para respaldar'); return; }
   // FIX: antes solo guardaba 'ordenes' pero avisaba "Respaldo descargado" como
   // si fuera completo -- si se perdía Firestore, clientes y gastos no volvían.
+  // v2.2: se agrega también el historial de meses archivados (caché local de
+  // ordenes_archivadas) y el tablero de Finanzas de checklist.html
+  // (fin_current/fin_historial) -- estos solo viven en localStorage de cada
+  // dispositivo hasta que alguien abre checklist.html, así que sin esto un
+  // respaldo "completo" igual podía perder el histórico de ganancias/
+  // inversiones manuales.
+  let finCurrent = null, finHistorial = [];
+  try { finCurrent = JSON.parse(localStorage.getItem('fin_current')||'null'); } catch(e) {}
+  try { finHistorial = JSON.parse(localStorage.getItem('fin_historial')||'[]'); } catch(e) {}
+  let ordenesHistorial = [];
+  try { ordenesHistorial = JSON.parse(localStorage.getItem('ordenes_historial')||'[]'); } catch(e) {}
   const data = JSON.stringify({
-    fecha: new Date().toISOString(), version: '2.1',
-    ordenes, clientes: window.clientes||[], gastos: window.gastos||[]
+    fecha: new Date().toISOString(), version: '2.2',
+    ordenes, clientes: window.clientes||[], gastos: window.gastos||[],
+    ordenes_historial: ordenesHistorial, fin_current: finCurrent, fin_historial: finHistorial
   }, null, 2);
   const blob = new Blob([data], { type: 'application/json;charset=utf-8' });
   const url = URL.createObjectURL(blob);
@@ -3290,7 +3363,7 @@ function respaldoJSON() {
   a.download = 'AlarmasReset-Respaldo-' + new Date().toISOString().split('T')[0] + '.json';
   document.body.appendChild(a); a.click(); document.body.removeChild(a);
   setTimeout(() => URL.revokeObjectURL(url), 5000);
-  toast('✅ Respaldo descargado (órdenes, clientes y gastos)');
+  toast('✅ Respaldo descargado (órdenes, clientes, gastos, meses archivados y Finanzas)');
 }
 
 async function cerrarSesionApp() {
@@ -3345,18 +3418,41 @@ function procesarRestaurarJSON(event) {
       const partes = [nuevas.length + ' órdenes'];
       if (nuevosClientes.length) partes.push(nuevosClientes.length + ' clientes');
       if (nuevosGastos.length) partes.push(nuevosGastos.length + ' gastos');
-      const enNube = !!(window._useFirebase && window._firebaseDb && window._uid);
+      // FIX: respaldoJSON() v2.2 también guarda el historial de meses
+      // archivados y el tablero de Finanzas (fin_current/fin_historial) --
+      // ambos solo viven en localStorage, así que se restauran ahí
+      // directamente (no en Firestore: ordenes_archivadas ya tiene su propio
+      // respaldo real en la nube, y finanzas/datos se vuelve a subir solo
+      // cuando se abra checklist.html en este dispositivo).
+      const traeHistorial = Array.isArray(data.ordenes_historial) && data.ordenes_historial.length;
+      const traeFinanzas = data.fin_current || (Array.isArray(data.fin_historial) && data.fin_historial.length);
+      // FIX: el aviso decía "... restaurados" sin aclarar que estas dos
+      // partes solo se guardan en localStorage de ESTE dispositivo (no en
+      // Firestore) -- si el usuario cambiaba de celular o borraba datos del
+      // navegador antes de abrir checklist.html, creía que ya estaban a
+      // salvo en la nube y no era así.
+      const partesLocales = [];
+      if (traeHistorial) partesLocales.push(data.ordenes_historial.length + ' meses archivados');
+      if (traeFinanzas) partesLocales.push('tablero de Finanzas');
+      const avisoLocal = partesLocales.length ? ' (' + partesLocales.join(', ') + ' solo en este dispositivo)' : '';
       const ok = await confirmarAccion('Restaurar respaldo',
-        '¿Restaurar ' + partes.join(', ') + '? Lo que traiga el archivo sobrescribe lo que tenga el mismo ID; lo demás se conserva.',
+        '¿Restaurar ' + partes.concat(partesLocales).join(', ') + '? Lo que traiga el archivo sobrescribe lo que tenga el mismo ID; lo demás se conserva.',
         '📂', 'Restaurar');
       if (!ok) return;
+      const enNube = !!(window._useFirebase && window._firebaseDb && window._uid);
+      const _restaurarLocalesExtra = () => {
+        if (traeHistorial) localStorage.setItem('ordenes_historial', JSON.stringify(data.ordenes_historial));
+        if (data.fin_current) localStorage.setItem('fin_current', JSON.stringify(data.fin_current));
+        if (Array.isArray(data.fin_historial) && data.fin_historial.length) localStorage.setItem('fin_historial', JSON.stringify(data.fin_historial));
+      };
       if (enNube) {
         try {
           const p1 = await _restaurarColeccionNube(nuevas, colOrdenes, docOrden);
           const p2 = await _restaurarColeccionNube(nuevosClientes, colClientes, docCliente);
           const p3 = await _restaurarColeccionNube(nuevosGastos, colGastos, docGasto);
+          _restaurarLocalesExtra();
           const pendiente = p1 || p2 || p3;
-          toast(pendiente ? '☁️ Respaldo guardado sin señal — se subirá al volver la conexión' : '✅ ' + partes.join(', ') + ' restaurados');
+          toast(pendiente ? '☁️ Respaldo guardado sin señal — se subirá al volver la conexión' : '✅ ' + partes.join(', ') + ' restaurados' + avisoLocal);
         } catch(err) {
           console.error(err);
           toast('⚠️ No se pudo restaurar en la nube: ' + (err.code || err.message || err));
@@ -3367,8 +3463,9 @@ function procesarRestaurarJSON(event) {
       await guardarLocal();
       if (nuevosClientes.length) { window.clientes = nuevosClientes; guardarClientesLocal(); }
       if (nuevosGastos.length) { window.gastos = nuevosGastos; guardarGastosLocal(); renderGastos(); }
+      _restaurarLocalesExtra();
       renderAll();
-      toast('✅ ' + partes.join(', ') + ' restaurados');
+      toast('✅ ' + partes.join(', ') + ' restaurados' + avisoLocal);
     } catch(err) {
       toast('⚠️ Error al leer el archivo: ' + err.message);
     }
