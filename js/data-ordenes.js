@@ -135,6 +135,11 @@ async function guardarOrden(orden, base) {
         const data = {...orden};
         data.fecha_creacion = Date.now();
         const ref = window.nuevoDoc(window.colOrdenes());
+        // El ID se genera en el cliente antes de escribir (doc() no espera al
+        // servidor) -- se asigna ya a `orden` para que el llamador lo tenga
+        // disponible justo después de este await (p.ej. para marcar
+        // _ingreso_registrado en la misma orden recién creada).
+        orden.id = ref.id;
         return await window._fsEscribir(setDoc(ref, data));
       }
     } catch(e) {

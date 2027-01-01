@@ -2017,6 +2017,18 @@ async function submitOrden() {
       productos: prods
     };
     if (editandoId) orden.id = editandoId;
+    // FIX (hallazgo de auditoría): `orden` se arma desde cero a partir del
+    // formulario y NUNCA trae _ingreso_registrado, aunque se esté editando
+    // una orden que ya lo tenía en Firestore. Sin copiarlo aquí, el guard de
+    // _registrarIngresoOrden no se entera y el dedupe cae de vuelta al
+    // arreglo truncado -- exactamente el caso que se quería reforzar: editar
+    // una orden (en vez de usar el botón "cambiar estado") y de paso
+    // marcarla Pagado, después de que ya había pasado por Pagado → Pendiente
+    // una vez y rotó el mes o se llenó el arreglo de movimientos.
+    if (editandoId) {
+      const prev = ordenes.find(o => o.id === editandoId);
+      if (prev && prev._ingreso_registrado) orden._ingreso_registrado = true;
+    }
     const res = await guardarOrden(orden, editandoId ? _editBase : null);
     // FIX: _registrarIngresoOrden() solo se llamaba desde cambiarEstado() y
     // abonarOrden() -- una orden creada directamente como "Pagado" (o
@@ -2024,7 +2036,24 @@ async function submitOrden() {
     // formulario, sin usar el botón de cambiar estado) nunca alimentaba el
     // tablero de Finanzas, subestimando la ganancia real del mes.
     const yaEraPagado = editandoId ? (_editBase && _editBase.estado === 'PAGADO') : false;
-    if (orden.estado === 'PAGADO' && !yaEraPagado) _registrarIngresoOrden(orden);
+    // guardarOrden() ya asignó orden.id (tanto para una orden nueva como
+    // editada) antes de devolver, así que aquí siempre se puede persistir
+    // la marca _ingreso_registrado en el mismo documento (ver hallazgo del
+    // auditor: evita contar dos veces el ingreso de una orden que pasa
+    // Pagado → Pendiente → Pagado después de que rotó el mes o se llenó el
+    // arreglo de movimientos).
+    if (orden.estado === 'PAGADO' && !yaEraPagado && _registrarIngresoOrden(orden)) {
+      if (window._useFirebase && window._firebaseDb && window._uid && orden.id) {
+        const { updateDoc } = window._firebaseModules;
+        updateDoc(docOrden(orden.id), { _ingreso_registrado: true }).catch(()=>{});
+      } else if (!window._useFirebase) {
+        // FIX (hallazgo de auditoría): en modo local puro, guardarOrden() ya
+        // persistió la orden ANTES de que _registrarIngresoOrden fijara la
+        // marca en memoria -- sin este guardarLocal() extra, la marca se
+        // perdía al recargar la app.
+        guardarLocal();
+      }
+    }
     if (activeFormMount === 'modal') cerrarModal();
     else {
       document.getElementById('form-nueva-wrapper').innerHTML = '';
@@ -2944,7 +2973,14 @@ async function cambiarEstado(id, nuevoEstado) {
       // El ingreso se registra solo después de que la escritura fue aceptada
       // (o quedó en la cola persistente), y _registrarIngresoOrden evita
       // contarlo dos veces si la orden se pasa a Pagado más de una vez.
-      if (nuevoEstado === 'PAGADO') _registrarIngresoOrden(orden);
+      if (nuevoEstado === 'PAGADO' && _registrarIngresoOrden(orden)) {
+        // Best-effort: marca persistente en la orden para que un futuro
+        // Pagado (después de revertir a Pendiente) no cuente este ingreso
+        // otra vez, aunque ya haya rotado el mes o se haya llenado el
+        // arreglo de movimientos. Si esta escritura falla, el dedupe por
+        // arreglo sigue funcionando como respaldo para el caso común.
+        updateDoc(ref, { _ingreso_registrado: true }).catch(()=>{});
+      }
       toast((res === 'pendiente' ? '☁️ Estado guardado sin señal: ' : '✅ Estado: ') + ESTADO_LABELS[nuevoEstado]);
       return;
     } catch(e) {
@@ -3038,8 +3074,11 @@ async function abonarOrden(id, monto) {
     orden.abonos = [...(orden.abonos||[]), abono];
     const pasaAPagado = (estadoServer||'').toUpperCase() === 'PAGADO' && (orden.estado||'').toUpperCase() !== 'PAGADO';
     orden.estado = estadoServer || orden.estado;
-    if (pasaAPagado) _registrarIngresoOrden(orden);
-    return pasaAPagado;
+    // ingresoNuevo: true solo si _registrarIngresoOrden de verdad registró
+    // (no si ya estaba marcada _ingreso_registrado de antes) -- se usa para
+    // decidir si vale la pena persistir la marca en Firestore.
+    const ingresoNuevo = pasaAPagado && _registrarIngresoOrden(orden);
+    return { pasaAPagado, ingresoNuevo };
   }
 
   if (window._useFirebase && window._firebaseDb && window._uid) {
@@ -3066,7 +3105,13 @@ async function abonarOrden(id, monto) {
         if (pasaAPagadoSrv) update.estado = 'PAGADO';
         tx.update(ref, update);
       });
-      const pasaAPagado = _aplicarLocal(nuevoACuenta, estadoFinal);
+      const { pasaAPagado, ingresoNuevo } = _aplicarLocal(nuevoACuenta, estadoFinal);
+      if (ingresoNuevo) {
+        // Best-effort (ver cambiarEstado): marca persistente para que un
+        // futuro Pagado no cuente este ingreso otra vez.
+        const { updateDoc } = window._firebaseModules;
+        updateDoc(ref, { _ingreso_registrado: true }).catch(()=>{});
+      }
       renderAll();
       toast('💰 Abono registrado: ' + fmt(monto) + (pasaAPagado ? ' — orden PAGADA' : ''));
       return true;
@@ -3094,20 +3139,32 @@ async function abonarOrden(id, monto) {
       const upd = { a_cuenta_total: increment(monto), abonos: arrayUnion(abono) };
       if (saldaLocal) upd.estado = 'PAGADO';
       window._fsEscribir(updateDoc(docOrden(id), upd), 0);
-      const pasaAPagado = _aplicarLocal(aCuentaPrevio + monto, saldaLocal ? 'PAGADO' : orden.estado);
+      const { pasaAPagado, ingresoNuevo } = _aplicarLocal(aCuentaPrevio + monto, saldaLocal ? 'PAGADO' : orden.estado);
+      if (ingresoNuevo) window._fsEscribir(updateDoc(docOrden(id), { _ingreso_registrado: true }), 0);
       renderAll();
       toast('☁️ Sin conexión — abono guardado en este dispositivo, se subirá solo' + (pasaAPagado?' (orden PAGADA)':''));
       return true;
     }
   }
-  const pasaAPagado = _aplicarLocal(aCuentaPrevio + monto, (total - (aCuentaPrevio + monto)) <= 0.01 ? 'PAGADO' : orden.estado);
+  const { pasaAPagado } = _aplicarLocal(aCuentaPrevio + monto, (total - (aCuentaPrevio + monto)) <= 0.01 ? 'PAGADO' : orden.estado);
   await guardarLocal();
   renderAll();
   toast('💰 Abono registrado: ' + fmt(monto) + (pasaAPagado ? ' — orden PAGADA' : ''));
   return true;
 }
 
+// FIX: el único dedupe era buscar `ordenId` dentro del arreglo de
+// movimientos del MES ACTUAL, que se trunca a 200 y se reinicia cada mes.
+// Si entre pasar de Pagado a Pendiente y de vuelta a Pagado ya había rotado
+// el mes (el registro quedó archivado en fin_historial) o se acumularon
+// 200+ movimientos nuevos que empujaron fuera el registro original, el
+// ingreso se contaba dos veces. Ahora se guarda además una marca
+// persistente en la propia orden (_ingreso_registrado, ver cambiarEstado/
+// abonarOrden/submitOrden) que no depende del arreglo de movimientos ni
+// del mes activo. Devuelve true solo si de verdad registró un ingreso
+// nuevo, para que el llamador sepa si debe persistir la marca.
 function _registrarIngresoOrden(orden) {
+  if (orden && orden._ingreso_registrado) return false;
   try {
     const mesKey = _getMesActual();
     let current = JSON.parse(localStorage.getItem('fin_current')||'null');
@@ -3116,10 +3173,10 @@ function _registrarIngresoOrden(orden) {
     }
     current.movimientos = current.movimientos || [];
     const monto = orden.total || 0;
-    if (monto <= 0) return;
+    if (monto <= 0) return false;
     // Una orden solo genera un ingreso: antes, pasar Pagado → Pendiente →
     // Pagado sumaba el total dos veces.
-    if (orden.id && current.movimientos.some(m => m.ordenId === orden.id)) return;
+    if (orden.id && current.movimientos.some(m => m.ordenId === orden.id)) return false;
     current.movimientos.unshift({
       id: Date.now(), tipo: 'ganancia', monto, ordenId: orden.id || null,
       desc: 'Orden pagada: ' + (orden.vehiculo||'') + ' — ' + (orden.cliente||''),
@@ -3129,7 +3186,9 @@ function _registrarIngresoOrden(orden) {
     current.ganancia = (current.ganancia||0) + monto;
     localStorage.setItem('fin_current', JSON.stringify(current));
     _syncFinToFirebaseDesdeIndex();
-  } catch(e) { console.warn('_registrarIngresoOrden:', e); }
+    if (orden) orden._ingreso_registrado = true;
+    return true;
+  } catch(e) { console.warn('_registrarIngresoOrden:', e); return false; }
 }
 
 // FIX: el ingreso que registra _registrarIngresoOrden() solo vivía en el
