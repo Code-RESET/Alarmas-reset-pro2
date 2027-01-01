@@ -1367,6 +1367,7 @@ function showTab(id, btn) {
   }
   if (id === 'nueva') {
     editandoId = null;
+    _editBase = null;
     mountOrdenForm(null, 'nueva');
   }
   if (id==='cotizaciones') {
@@ -2039,6 +2040,7 @@ async function submitOrden() {
 // MODAL
 function abrirModalNueva() {
   editandoId = null;
+  _editBase = null;
   document.getElementById('modal-title').textContent = 'Nueva Orden';
   mountOrdenForm(null, 'modal');
 }
@@ -2054,7 +2056,12 @@ function cerrarModal() {
   document.getElementById('modal-orden').classList.remove('open');
   document.getElementById('modal-body').innerHTML = '';
   if (activeFormMount === 'modal') activeFormMount = null;
+  // FIX (higiene de estado): editandoId ya se limpiaba aquí, pero _editBase
+  // no -- quedaba un _editBase "fantasma" de la edición anterior en memoria
+  // tras cerrar el modal sin guardar. Hoy no causaba bug visible porque todo
+  // lo que lee _editBase está condicionado por editandoId, pero es frágil.
   editandoId = null;
+  _editBase = null;
 }
 
 // ═══════════════════════════════════════
@@ -3136,26 +3143,29 @@ function _registrarIngresoOrden(orden) {
 // Se sube el doc completo (current + historial) en vez de un merge parcial
 // para no depender de que Firestore ya tenga un documento previo: las
 // reglas de Firestore exigen que 'historial' esté presente siempre.
+// FIX: la primera versión hacía getDoc() y luego setDoc() por separado (sin
+// transacción) -- si checklist.html escribía un historial más nuevo justo
+// entre esas dos llamadas, este setDoc lo pisaba con el historial viejo que
+// ya se había leído (lost update, silencioso). Con runTransaction, Firestore
+// aborta y reintenta la transacción si detecta que el documento cambió
+// entre la lectura y la escritura, así que ya no hay ventana de carrera.
 let _finSyncTimerIndex = null;
 function _syncFinToFirebaseDesdeIndex() {
   if (!window._useFirebase || !window._firebaseDb || !window._uid) return;
   clearTimeout(_finSyncTimerIndex);
   _finSyncTimerIndex = setTimeout(async () => {
     try {
-      const { doc, getDoc, setDoc } = window._firebaseModules;
+      const { doc, runTransaction } = window._firebaseModules;
       const ref = doc(window._firebaseDb, 'usuarios', window._uid, 'finanzas', 'datos');
       const current = JSON.parse(localStorage.getItem('fin_current') || 'null');
       if (!current) return;
-      let historial = [];
-      try {
-        const snap = await getDoc(ref);
-        historial = (snap.exists() && Array.isArray(snap.data().historial))
+      await runTransaction(window._firebaseDb, async tx => {
+        const snap = await tx.get(ref);
+        const historial = (snap.exists() && Array.isArray(snap.data().historial))
           ? snap.data().historial
           : JSON.parse(localStorage.getItem('fin_historial') || '[]');
-      } catch(e) {
-        historial = JSON.parse(localStorage.getItem('fin_historial') || '[]');
-      }
-      await setDoc(ref, { current, historial });
+        tx.set(ref, { current, historial });
+      });
     } catch(e) { console.warn('Finanzas sync (index.html):', e); }
   }, 500);
 }
@@ -3416,13 +3426,20 @@ function procesarRestaurarJSON(event) {
       // cuando se abra checklist.html en este dispositivo).
       const traeHistorial = Array.isArray(data.ordenes_historial) && data.ordenes_historial.length;
       const traeFinanzas = data.fin_current || (Array.isArray(data.fin_historial) && data.fin_historial.length);
-      if (traeHistorial) partes.push(data.ordenes_historial.length + ' meses archivados');
-      if (traeFinanzas) partes.push('tablero de Finanzas');
-      const enNube = !!(window._useFirebase && window._firebaseDb && window._uid);
+      // FIX: el aviso decía "... restaurados" sin aclarar que estas dos
+      // partes solo se guardan en localStorage de ESTE dispositivo (no en
+      // Firestore) -- si el usuario cambiaba de celular o borraba datos del
+      // navegador antes de abrir checklist.html, creía que ya estaban a
+      // salvo en la nube y no era así.
+      const partesLocales = [];
+      if (traeHistorial) partesLocales.push(data.ordenes_historial.length + ' meses archivados');
+      if (traeFinanzas) partesLocales.push('tablero de Finanzas');
+      const avisoLocal = partesLocales.length ? ' (' + partesLocales.join(', ') + ' solo en este dispositivo)' : '';
       const ok = await confirmarAccion('Restaurar respaldo',
-        '¿Restaurar ' + partes.join(', ') + '? Lo que traiga el archivo sobrescribe lo que tenga el mismo ID; lo demás se conserva.',
+        '¿Restaurar ' + partes.concat(partesLocales).join(', ') + '? Lo que traiga el archivo sobrescribe lo que tenga el mismo ID; lo demás se conserva.',
         '📂', 'Restaurar');
       if (!ok) return;
+      const enNube = !!(window._useFirebase && window._firebaseDb && window._uid);
       const _restaurarLocalesExtra = () => {
         if (traeHistorial) localStorage.setItem('ordenes_historial', JSON.stringify(data.ordenes_historial));
         if (data.fin_current) localStorage.setItem('fin_current', JSON.stringify(data.fin_current));
@@ -3435,7 +3452,7 @@ function procesarRestaurarJSON(event) {
           const p3 = await _restaurarColeccionNube(nuevosGastos, colGastos, docGasto);
           _restaurarLocalesExtra();
           const pendiente = p1 || p2 || p3;
-          toast(pendiente ? '☁️ Respaldo guardado sin señal — se subirá al volver la conexión' : '✅ ' + partes.join(', ') + ' restaurados');
+          toast(pendiente ? '☁️ Respaldo guardado sin señal — se subirá al volver la conexión' : '✅ ' + partes.join(', ') + ' restaurados' + avisoLocal);
         } catch(err) {
           console.error(err);
           toast('⚠️ No se pudo restaurar en la nube: ' + (err.code || err.message || err));
@@ -3448,7 +3465,7 @@ function procesarRestaurarJSON(event) {
       if (nuevosGastos.length) { window.gastos = nuevosGastos; guardarGastosLocal(); renderGastos(); }
       _restaurarLocalesExtra();
       renderAll();
-      toast('✅ ' + partes.join(', ') + ' restaurados');
+      toast('✅ ' + partes.join(', ') + ' restaurados' + avisoLocal);
     } catch(err) {
       toast('⚠️ Error al leer el archivo: ' + err.message);
     }
