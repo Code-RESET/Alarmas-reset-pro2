@@ -1393,6 +1393,29 @@ const STATIC_TABS = ['pantallas','camaras','alarmas','gps','luces'];
 // ══════════════════════════════════════════
 let _useFirebase = false;
 
+// FIX (hallazgo de auditoría): Firestore guarda en caché local (IndexedDB) una
+// escritura hecha sin conexión y la sube sola al volver la red, pero la
+// promesa de setDoc/deleteDoc no se resuelve hasta que el servidor confirma
+// (mismo comportamiento documentado en js/firestore-paths.js para index.html).
+// addCustomItem()/saveService() usan una bandera (_guardandoCustomItem/
+// _guardandoService) para evitar duplicados por doble toque, y esa bandera
+// solo se libera en el `finally` cuando el `await` termina -- sin este
+// helper, sin señal esa bandera se quedaba en true indefinidamente (hasta
+// que volviera la conexión), bloqueando cualquier otro intento de guardar.
+function _fsEscribir(promesa, ms = 4000) {
+  let tarde = false;
+  promesa.catch(e => {
+    if (tarde) {
+      console.error('Escritura rechazada por Firestore:', e);
+      if (typeof toast === 'function') toast('⚠️ Un cambio no se pudo guardar en la nube: ' + (e.code || e.message || e));
+    }
+  });
+  return Promise.race([
+    promesa.then(() => 'ok'),
+    new Promise(res => setTimeout(() => { tarde = true; res('pendiente'); }, ms))
+  ]);
+}
+
 function updateFbBadge(online) {
   _useFirebase = online;
   const badge = document.getElementById('fb-status');
@@ -1462,7 +1485,7 @@ async function addCustomItem(panel) {
       try {
         const { doc, setDoc } = window._fs;
         const docId = panel + '_' + itemId;
-        await setDoc(doc(window._db, 'usuarios', window._uid, 'checklist_custom_items', docId), { panel, ...newItem, createdAt: itemId });
+        await _fsEscribir(setDoc(doc(window._db, 'usuarios', window._uid, 'checklist_custom_items', docId), { panel, ...newItem, createdAt: itemId }));
         // onSnapshot actualizará _customCache y re-renderizará
       } catch(e) {
         console.error(e);
@@ -1824,7 +1847,7 @@ async function saveService() {
     if (_useFirebase && window._db && window._uid) {
       try {
         const { doc, setDoc } = window._fs;
-        await setDoc(doc(window._db, 'usuarios', window._uid, 'checklist_services', String(id)), svc);
+        await _fsEscribir(setDoc(doc(window._db, 'usuarios', window._uid, 'checklist_services', String(id)), svc));
         // onSnapshot actualizará _servicesCache y re-renderizará
       } catch(e) {
         console.error(e);
